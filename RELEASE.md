@@ -3,6 +3,29 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.11.1
+
+**Date:** 2026-11-30
+**Previous release:** v0.11.0
+
+`otprobe` is built on go-otfp v0.11.0 (was v0.10.0). The library is unchanged; two of its tests no longer fail intermittently under load.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.11.0. For `otprobe` users, v0.11.0 changes:
+  - **Late connections.** `otprobe`'s dialer (direct, `--source-addr` or `--proxy`) may return a connection after a probe's time has run out. The library now closes it and sends nothing on it.
+  - **Probe goroutines.** Each probe of a scan runs on a goroutine of the engine, sequential scans included. The results, the exit codes, the JSON output and the `--debug` lines on stderr are unchanged.
+  - **IEEE 2030.5 over TLS.** `tls://` and `--tls` still do not verify the server's certificate, so GET /dcap is sent as before. Only an application's own `Target.TLS` that verifies changes this.
+  - **What does not reach `otprobe`.** It sets neither `EngineConfig.Authorize` nor `OnProbe`, has no `--dry-run`, and does not call `Engine.Detect`. The decision points, the probe facts and `Detect`'s `MaxIntrusiveness` check of v0.11.0 are for applications of the library only (LIMITATIONS.md).
+- Release workflow: `go-package-release.yml` and `go-binary-release.yml` at otfabric/.github v3.9.0 (was v3.8.0). These refuse RELEASE.md notes that a `**Status:** draft` line marks as a draft.
+
+### Tests
+
+- `internal/chaos` `ClosedUDP` keeps the closed port reserved until the test ends, with a socket connected to the discard port. Before, it released the port, and the kernel could hand it out again: to the probe as its own source port (the probe then read its own datagram) or to another test's socket. On Windows, where a connected socket discards datagrams from other peers and no ICMP is sent, the port is released as before. `internal/wire` `TestDatagramPortUnreachable` bounds the refusal by the first receive window, not by 500 ms.
+- `internal/httpx` `TestLimits` no longer counts the fake peer's 64 KiB read buffer against the client's allocation budget: the peer now allocates before the count starts.
+
+---
+
 ## v0.11.0
 
 **Date:** 2026-11-30
