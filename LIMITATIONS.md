@@ -58,6 +58,33 @@ What go-otfp does not do, or does with restrictions.
   through it, and an HTTP proxy is not supported.
 - **Below `MatchThreshold`** (0.50) a result is a hint, not a match.
 
+## Decision points and facts
+
+What the application can decide and observe, and where that ends
+([SECURITY.md](SECURITY.md#decision-points),
+[OBSERVABILITY.md](OBSERVABILITY.md#probe-facts)):
+
+- **Per step, tables only.** `Authorize` decides a whole probe. The steps
+  within one (an identity request, a read-only read, STARTDT) are decided by
+  `Mode`, `MaxIntrusiveness` and `iec104.Fingerprinter.StartDT`, not by a
+  callback per request: a probe that is allowed sends every step those
+  tables allow.
+- **Direct calls.** A fingerprinter called without the engine
+  (`fp.Detect`) asks no `Authorize` and reports no facts; its `Options`
+  (dialer, mode, intrusiveness) apply.
+- **Own dialling.** A fingerprinter of the application's own that does not
+  dial through `Options.Dial` bypasses the dialer and is not counted.
+- **Stages.** `Written` counts octets the operating system accepted, not
+  octets the device received; no fact says what a device did with a probe.
+- **Bounds of a protocol.** The facts count the transport's bounds (stray
+  datagrams, read and trace bounds). The bounds of each fingerprinter
+  (SECURITY.md, "Resource limits": Modbus "more follows", MQTT packets in a
+  window, …) end a probe as documented there and are not reported as facts.
+- **No dry run in the CLI.** `Engine.Plan` returns what a scan would
+  consider; `otprobe` has no flag for it yet.
+- **No deadline of its own** for a decision: `Authorize` runs until it
+  returns or the scan's context ends.
+
 ## Effect on the target
 
 Probing is active network traffic: probes may raise alerts in OT intrusion

@@ -9,6 +9,20 @@ import "github.com/otfabric/go-otfp/core"
 ## Constants
 
 ```go
+const (
+	// RefusedByAuthorize is a refusal of EngineConfig.Authorize.
+	RefusedByAuthorize = "authorize"
+	// RefusedByDialer is a Dialer error that wraps ErrRefused.
+	RefusedByDialer = "dialer"
+	// RefusedByIntrusiveness is Engine.Detect of a fingerprinter whose
+	// Info.Intrusiveness exceeds EngineConfig.MaxIntrusiveness.
+	RefusedByIntrusiveness = "intrusiveness"
+)
+```
+
+Refusers: RefusedError.By.
+
+```go
 const DefaultTimeout = 3 * time.Second
 ```
 
@@ -17,10 +31,28 @@ DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 ## Variables
 
 ```go
+var ErrCallbackExited = errors.New("it called runtime.Goexit")
+```
+
+ErrCallbackExited is the cause of an error for application code that ended its goroutine with runtime.Goexit instead of returning.
+
+```go
+var ErrLateDecision = errors.New("the probe's context ended before the decision allowed it")
+```
+
+ErrLateDecision is the cause of a refusal for a decision that had not allowed a probe when the probe's context ended.
+
+```go
 var ErrNoFingerprinters = errors.New("no fingerprinter applies to the target")
 ```
 
 ErrNoFingerprinters is returned by the engine when no registered fingerprinter applies to the target (for example a UDP target and only TCP fingerprinters selected).
+
+```go
+var ErrRefused = errors.New("refused")
+```
+
+ErrRefused is matched (errors.Is) by every \*RefusedError. A Dialer that refuses a destination returns an error that wraps it, such as fmt.Errorf("%w: %s not allowed", core.ErrRefused, addr): ClassifyDial then reports a \*RefusedError instead of a \*ConnectionError.
 
 ## Functions
 
@@ -30,7 +62,7 @@ ErrNoFingerprinters is returned by the engine when no registered fingerprinter a
 func ClassifyDial(p Protocol, addr string, err error) error
 ```
 
-ClassifyDial maps a dial failure to \*TimeoutError or \*ConnectionError.
+ClassifyDial maps a dial failure to \*RefusedError (an error that wraps ErrRefused: a Dialer refused the destination), \*TimeoutError or \*ConnectionError.
 
 ### func ClassifyIO
 
@@ -49,6 +81,39 @@ func IsTimeout(err error) bool
 IsTimeout reports whether err is a deadline or timeout error.
 
 ## Types
+
+### type Anomaly
+
+```go
+type Anomaly uint8
+```
+
+Anomaly is an event of a response that a fingerprinter tolerated or a bound it applied, for Options.Note.
+
+```go
+const (
+	AnomalyDiscarded Anomaly = iota + 1
+	AnomalyStrayLimit
+	AnomalyReadLimit
+	AnomalyTraceLimit
+)
+```
+
+Anomalies; each counts in the field of ProbeCounts of the same name.
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, p Probe) error
+```
+
+Authorizer decides whether the engine may run one probe. It returns nil to allow it and an error to refuse it. A refused probe sends nothing: the engine does not call the fingerprinter, and so dials nothing. Its result has Matched false and Error a \*RefusedError that wraps the error returned, and the scan goes on with the next probe.
+
+The decision is supplemental: it is asked after the engine's own selection (Protocols, Exclude, MaxIntrusiveness, LikelyOnly, the early stop) and can only refuse what that selection runs. It grants one attempt of one fingerprinter: every connection that fingerprinter opens for it, through the Dialer, which still decides each destination, and within the Mode and MaxIntrusiveness of the Probe. The grant ends when the fingerprinter returns. It is asked again for every probe of every scan.
+
+ctx is the context of the probe: the scan's, which in a parallel scan an early stop also ends. The engine sets no deadline of its own. An Authorizer that does not return normally refuses: a panic, and a call of runtime.Goexit, which ends only the goroutine the engine runs the decision on. One that returns nil after ctx ended refuses too, and while it has not returned nothing is sent: when ctx ends first the engine refuses the probe without waiting for the decision, whose answer is then ignored. A refusal is the error of the probe's result and, with EngineConfig.OnProbe, a ProbeRefused fact.
+
+The engine calls it on a goroutine of its own, concurrently with EngineConfig.Parallel; it must be safe for concurrent use.
 
 ### type Confidence
 
@@ -193,7 +258,7 @@ Engine runs the fingerprinters of a registry against targets. It is safe for con
 func NewEngine(registry *Registry, config EngineConfig) *Engine
 ```
 
-NewEngine returns an engine over registry. The engine keeps its own copy of config, the Protocols and Exclude slices included; the registry, the Dialer, the Observer and the Logger are shared with the caller.
+NewEngine returns an engine over registry. The engine keeps its own copy of config, the Protocols and Exclude slices included; the registry, the Dialer, the Observer, the Logger, Authorize and OnProbe are shared with the caller.
 
 #### func (Engine) Config
 
@@ -209,7 +274,15 @@ Config returns a copy of the engine's configuration: changing it, its Protocols 
 func (e *Engine) Detect(ctx context.Context, target Target, p Protocol) (Result, error)
 ```
 
-Detect runs one protocol's fingerprinter against target, over target.Network.
+Detect runs one protocol's fingerprinter against target, over target.Network. It names its protocol, so Protocols, Exclude and LikelyOnly do not apply; MaxIntrusiveness and Authorize do. A fingerprinter graded above MaxIntrusiveness is not called: its result's Error is a \*RefusedError (RefusedByIntrusiveness), with a nil error from Detect.
+
+#### func (Engine) Plan
+
+```go
+func (e *Engine) Plan(target Target) ([]Probe, error)
+```
+
+Plan returns the probes Scan would consider for target, in the order it would run them, and sends nothing: a dry run. It applies the engine's selection (Protocols, Exclude, MaxIntrusiveness, LikelyOnly and the target's network). Which of them a scan then runs depends on what it finds (EarlyStop, StopOnRefused), on Authorize and on the context. The probes carry no Scan and no DetectionID. It returns the errors Scan returns for an invalid target and when no fingerprinter applies.
 
 #### func (Engine) Scan
 
@@ -282,6 +355,20 @@ type EngineConfig struct {
 
 	// Logger receives debug output. Nil is silent.
 	Logger Logger
+
+	// Authorize, when set, decides every probe of Scan and Detect before
+	// the fingerprinter is called, so before anything of the probe is
+	// dialled or sent: see Authorizer. Nil allows every probe the
+	// selection above runs.
+	Authorize Authorizer
+
+	// OnProbe, when set, receives the facts of every probe: skipped,
+	// refused, started, finished and withdrawn (ProbeFact), keyed by the
+	// scan and the attempt. It is called synchronously, on a goroutine of
+	// its own for each fact, and the engine waits for it: it must not
+	// block. A panic or runtime.Goexit in it is ignored; it cannot change
+	// what the engine does. Nil reports nothing and costs nothing.
+	OnProbe func(ProbeFact)
 }
 ```
 
@@ -608,7 +695,7 @@ type Observer interface {
 
 Observer receives scan progress callbacks, e.g. for audit logs or progress bars. Implementations must be safe for concurrent use when EngineConfig.Parallel is set, and must not block: a callback runs on the goroutine of its probe, with no lock of the engine held, and delays that probe only. It may cancel the scan's context.
 
-A callback that does not return normally is recovered by the engine, in sequential and in parallel scans, and becomes the error of that probe's result (a \*DetectError of operation "observer"); the scan goes on. When OnStart does not return normally the fingerprinter is not run: an observer that records every probe before it is sent sees no probe it did not record.
+A callback that does not return normally is recovered by the engine, in sequential and in parallel scans, and becomes the error of that probe's result (a \*DetectError of operation "observer"); the scan goes on. That holds for a panic and for runtime.Goexit, which ends the goroutine the engine runs the probe on and no other (the error then wraps ErrCallbackExited, and OnResult is not called for that probe). When OnStart does not return normally the fingerprinter is not run: an observer that records every probe before it is sent sees no probe it did not record. A probe that a decision refuses (Authorize, or Engine.Detect above MaxIntrusiveness) gets no OnStart; its result goes to OnResult.
 
 ### type Options
 
@@ -632,6 +719,10 @@ type Options struct {
 	// Dialer opens the connections of the attempt; nil uses net.Dialer
 	// with the target's timeout. Fingerprinters dial through Options.Dial.
 	Dialer Dialer
+
+	// meter counts what the probe's connections carry, for
+	// EngineConfig.OnProbe; nil otherwise.
+
 }
 ```
 
@@ -643,7 +734,7 @@ Options configure one detection attempt.
 func (o Options) Dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
 ```
 
-Dial opens a connection for a fingerprinter: with o.Dialer, or, when it is nil, with a net.Dialer bounded by timeout. A custom Dialer is called with a context that already carries timeout (when positive) and should honour it; that context is cancelled once Dial returns, so the connection must not depend on it. A Dialer that returns no connection and no error fails; a connection returned together with an error is closed. Fingerprinters outside this module (see examples/custom) dial through it so that the caller's Dialer covers them too.
+Dial opens a connection for a fingerprinter: with o.Dialer, or, when it is nil, with a net.Dialer bounded by timeout. A custom Dialer is called with a context that already carries timeout (when positive) and should honour it; that context is cancelled once Dial returns, so the connection must not depend on it. A Dialer that returns no connection and no error fails; a connection returned together with an error is closed, and so is one returned after ctx ended: Dial then fails with the context's error, and nothing is sent on it. A Dialer refuses a destination with an error that wraps ErrRefused; ClassifyDial reports it as a \*RefusedError. Fingerprinters outside this module (see examples/custom) dial through it so that the caller's Dialer covers them too.
 
 #### func (Options) Log
 
@@ -652,6 +743,149 @@ func (o Options) Log() Logger
 ```
 
 Log returns the logger, never nil.
+
+#### func (Options) Note
+
+```go
+func (o Options) Note(a Anomaly)
+```
+
+Note counts an anomaly in the facts of the probe these options belong to (EngineConfig.OnProbe). Without OnProbe, and for options the engine did not make, it does nothing. It is safe for concurrent use.
+
+### type Probe
+
+```go
+type Probe struct {
+	// Scan identifies the Scan or Detect call the probe belongs to. It is
+	// the same in every Probe and ProbeFact of that call, and empty in
+	// what Engine.Plan returns and when neither Authorize nor OnProbe is
+	// set.
+	Scan string
+	// DetectionID identifies this attempt: the probe's Result and its
+	// ProbeFacts carry the same value. Empty in what Engine.Plan returns
+	// and when neither Authorize nor OnProbe is set.
+	DetectionID string
+	// Target is the endpoint, as the caller gave it. Target.TLS is shared
+	// and must not be modified.
+	Target Target
+	// Protocol is what the fingerprinter detects.
+	Protocol Protocol
+	// Mode is the engine's mode: in ModeIdentify the fingerprinter also
+	// sends the protocol's read-only identity requests.
+	Mode Mode
+	// Intrusiveness is the fingerprinter's grade (Info.Intrusiveness), and
+	// MaxIntrusiveness what the engine allows it to use for optional
+	// read-only steps (Options.MaxIntrusiveness).
+	Intrusiveness, MaxIntrusiveness Intrusiveness
+	// Description summarises what the fingerprinter sends
+	// (Info.Description).
+	Description string
+}
+```
+
+Probe is one run of a fingerprinter against one target, as the engine plans it and as EngineConfig.Authorize decides it.
+
+What identifies the endpoint is a network address the caller named: Target.Host and Target.Port as given, not the address a name resolves to (the Dialer sees that). Nothing in a Probe comes from the device.
+
+### type ProbeCounts
+
+```go
+type ProbeCounts struct {
+	// Connections is the number of connections the Dialer opened.
+	Connections int
+	// Written and Read are the octets written to and read from those
+	// connections, TLS records included: written is accepted by the
+	// operating system, not known to be received by the device.
+	Written, Read uint64
+	// Discarded is the number of datagrams a UDP round trip read that were
+	// not its answer.
+	Discarded int
+	// StrayLimit is the number of UDP round trips that ended after
+	// internal/wire's MaxStrays such datagrams.
+	StrayLimit int
+	// ReadLimit is the number of reads that stopped at their bound before
+	// the end of a frame, and of datagrams that filled the read buffer.
+	ReadLimit int
+	// TraceLimit is the number of exchanges left out of the trace
+	// (Options.Trace) because it was full.
+	TraceLimit int
+}
+```
+
+ProbeCounts is what the connections of one probe carried, counted on every connection the fingerprinter opened through Options.Dial (all of the built-in fingerprinters' connections). A fingerprinter that dials otherwise is not counted.
+
+### type ProbeFact
+
+```go
+type ProbeFact struct {
+	Stage ProbeStage
+	// Scan identifies the Scan or Detect call: the same in every fact and
+	// Probe of it, and different for every call.
+	Scan string
+	// DetectionID identifies the attempt, as Probe.DetectionID and the
+	// result's DetectionID. Empty for ProbeSkipped.
+	DetectionID string
+	// Target is the endpoint as the caller gave it; Protocol the
+	// fingerprinter's.
+	Target   Target
+	Protocol Protocol
+	// Skip is why a ProbeSkipped probe was not run.
+	Skip SkipReason
+	// Err is the *RefusedError of ProbeRefused, and the result's Error of
+	// ProbeFinished (nil when the fingerprinter decided).
+	Err error
+	// Matched and Confidence are the result's, for ProbeFinished.
+	Matched    bool
+	Confidence Confidence
+	// Duration is how long the fingerprinter ran, for ProbeFinished.
+	Duration time.Duration
+	// Counts is what the probe's connections carried, for ProbeFinished.
+	Counts ProbeCounts
+}
+```
+
+ProbeFact is one fact of one probe, for EngineConfig.OnProbe. It is a value: changing it changes nothing in the engine. Target.TLS and Err are shared.
+
+### type ProbeStage
+
+```go
+type ProbeStage uint8
+```
+
+ProbeStage is the stage of a probe a ProbeFact reports.
+
+```go
+const (
+	// ProbeSkipped: the engine planned the probe, or found it in the
+	// registry, and did not run it; Skip says why. Nothing was sent and no
+	// decision was asked.
+	ProbeSkipped ProbeStage = iota + 1
+	// ProbeRefused: a decision refused the probe (Authorize, or Engine.Detect
+	// above MaxIntrusiveness). Nothing was sent; Err is the *RefusedError.
+	ProbeRefused
+	// ProbeStarted: the probe was allowed and is handed to the
+	// fingerprinter. Nothing is known to be sent yet.
+	ProbeStarted
+	// ProbeFinished: the engine settled the probe's result, after
+	// Observer.OnResult: the fingerprinter returned, or it was not called
+	// because OnStart did not return normally, or it or a callback ended
+	// its goroutine. Counts says what the probe's connections carried.
+	ProbeFinished
+	// ProbeWithdrawn: in a parallel scan, an early stop cancelled the probe
+	// while it ran; its result is not in the Report.
+	ProbeWithdrawn
+)
+```
+
+Stages, in the order a probe passes them. A probe's facts are Skipped, or Refused, or Started (when the fingerprinter is called) and Finished, and, in a parallel scan whose early stop cancelled it, Withdrawn after Finished.
+
+#### func (ProbeStage) String
+
+```go
+func (s ProbeStage) String() string
+```
+
+String returns "skipped", "refused", "started", "finished" or "withdrawn".
 
 ### type Protocol
 
@@ -759,6 +993,46 @@ ProtocolNotFoundError is returned when a requested protocol has no registered fi
 ```go
 func (e *ProtocolNotFoundError) Error() string
 ```
+
+### type RefusedError
+
+```go
+type RefusedError struct {
+	Protocol Protocol
+	// Addr is the target, "host:port".
+	Addr string
+	// By names the decision: RefusedByAuthorize, RefusedByDialer or
+	// RefusedByIntrusiveness.
+	By string
+	// Err is the decision's error, or why the decision failed: a panic,
+	// ErrCallbackExited, or ErrLateDecision with the context's error.
+	Err error
+}
+```
+
+RefusedError is a probe, or a connection of a probe, that a decision refused before anything was sent on it. It matches ErrRefused.
+
+#### func (RefusedError) Error
+
+```go
+func (e *RefusedError) Error() string
+```
+
+#### func (RefusedError) Is
+
+```go
+func (e *RefusedError) Is(target error) bool
+```
+
+Is reports whether target is ErrRefused.
+
+#### func (RefusedError) Unwrap
+
+```go
+func (e *RefusedError) Unwrap() error
+```
+
+Unwrap returns the decision's error.
 
 ### type Registry
 
@@ -973,6 +1247,46 @@ func (r Result) WithIdentity(id *Identity) Result
 
 WithIdentity returns r with Identity set, unless id holds nothing.
 
+### type SkipReason
+
+```go
+type SkipReason uint8
+```
+
+SkipReason says why a probe was skipped.
+
+```go
+const (
+	// SkipNotSelected: Protocols does not name the protocol, or Exclude
+	// does.
+	SkipNotSelected SkipReason = iota + 1
+	// SkipIntrusiveness: the fingerprinter is graded above
+	// MaxIntrusiveness.
+	SkipIntrusiveness
+	// SkipNotLikely: LikelyOnly, and the target's port is not one of the
+	// protocol's while another protocol's is.
+	SkipNotLikely
+	// SkipEarlyStop: an earlier probe matched with HighConfidenceThreshold
+	// (EarlyStop), and the probe does not refine that protocol.
+	SkipEarlyStop
+	// SkipPortRefused: an earlier probe found the TCP port refusing
+	// connections (StopOnRefused).
+	SkipPortRefused
+	// SkipCancelled: the scan's context ended before the probe started.
+	SkipCancelled
+)
+```
+
+Skip reasons.
+
+#### func (SkipReason) String
+
+```go
+func (r SkipReason) String() string
+```
+
+String returns a short name: "not selected", "intrusiveness", "not likely", "early stop", "port refused" or "cancelled".
+
 ### type Target
 
 ```go
@@ -996,8 +1310,13 @@ type Target struct {
 	// TLS, when non-nil, makes TCP fingerprinters run over TLS with this
 	// configuration: Modbus/TCP Security, IEC 62351-3 for IEC 104 and
 	// DNP3, EtherNet/IP over TLS, OCPP over wss://, OpenADR over HTTPS.
-	// ServerName defaults to Host. Fingerprinters that negotiate TLS
-	// themselves (IEEE 2030.5) start from a clone of it.
+	// ServerName defaults to Host. Its verification applies: with a
+	// configuration that verifies, a fingerprinter sends nothing over a
+	// connection whose server certificate does not verify. IEEE 2030.5
+	// first reads the server's plaintext TLS flight to its own ClientHello,
+	// which verifies nothing, and makes its GET /dcap over a handshake
+	// with a clone of this configuration that presents no client
+	// certificate. ParseTarget's tls:// scheme does not verify.
 	TLS *tls.Config
 
 	// Path, when set, overrides the WebSocket path OCPP tries first. The

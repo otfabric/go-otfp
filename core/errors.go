@@ -94,10 +94,19 @@ func (e *ProtocolNotFoundError) Error() string {
 	return "no fingerprinter registered for " + e.Protocol.String()
 }
 
-// ClassifyDial maps a dial failure to *TimeoutError or *ConnectionError.
+// ClassifyDial maps a dial failure to *RefusedError (an error that wraps
+// ErrRefused: a Dialer refused the destination), *TimeoutError or
+// *ConnectionError.
 func ClassifyDial(p Protocol, addr string, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, ErrRefused) {
+		var re *RefusedError
+		if errors.As(err, &re) {
+			return err
+		}
+		return &RefusedError{Protocol: p, Addr: addr, By: RefusedByDialer, Err: err}
 	}
 	if IsTimeout(err) {
 		return &TimeoutError{Protocol: p, Addr: addr, Op: "dial", Err: err}

@@ -23,7 +23,10 @@ var errNoConnection = errors.New("dialer returned no connection")
 // a context that already carries timeout (when positive) and should honour
 // it; that context is cancelled once Dial returns, so the connection must
 // not depend on it. A Dialer that returns no connection and no error fails;
-// a connection returned together with an error is closed. Fingerprinters
+// a connection returned together with an error is closed, and so is one
+// returned after ctx ended: Dial then fails with the context's error, and
+// nothing is sent on it. A Dialer refuses a destination with an error that
+// wraps ErrRefused; ClassifyDial reports it as a *RefusedError. Fingerprinters
 // outside this module (see examples/custom) dial through it so that the
 // caller's Dialer covers them too.
 func (o Options) Dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
@@ -48,6 +51,15 @@ func (o Options) Dial(ctx context.Context, network, addr string, timeout time.Du
 	}
 	if conn == nil {
 		return nil, errNoConnection
+	}
+	if err := ctx.Err(); err != nil {
+		// The Dialer allowed after the attempt ended: refuse the late allow.
+		_ = conn.Close()
+		return nil, err
+	}
+	if o.meter != nil {
+		o.meter.conns.Add(1)
+		conn = meteredConn{Conn: conn, m: o.meter}
 	}
 	return conn, nil
 }

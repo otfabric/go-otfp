@@ -117,6 +117,7 @@ type Options struct { Mode Mode; Trace bool; Logger Logger; MaxIntrusiveness Int
 
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 func (Options) Dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
+func (Options) Note(Anomaly)   // counts an anomaly in the probe's facts (OnProbe)
 
 type Info struct {
 	Protocol      Protocol
@@ -148,7 +149,10 @@ cancelled once `Dial` returns. Like `net.Dialer`, it returns a non-nil
 connection exactly when the error is nil: no connection and no error fails
 the dial, and a connection returned together with an error is closed. The
 built-in fingerprinters all dial through it; a fingerprinter of your own
-should too (`examples/custom`), so that the caller's `Dialer` covers it.
+should too (`examples/custom`), so that the caller's `Dialer` covers it. A
+connection the `Dialer` returns after the context ended is closed and `Dial`
+fails with the context's error. A `Dialer` refuses a destination with an
+error that wraps `ErrRefused`; `ClassifyDial` makes it a `*RefusedError`.
 
 ### Registry
 
@@ -184,6 +188,8 @@ type EngineConfig struct {
 	Dialer                  Dialer        // nil: net.Dialer; passed to every fingerprinter's Options
 	Observer                Observer
 	Logger                  Logger
+	Authorize               Authorizer      // v0.11.0: decides each probe before it is sent
+	OnProbe                 func(ProbeFact) // v0.11.0: typed facts of every probe
 }
 func DefaultEngineConfig() EngineConfig  // early stop, stop on refused, read-only
 func SafeEngineConfig() EngineConfig     // + passive only, likely-first, 250ms pacing
@@ -192,6 +198,7 @@ type Engine struct{ /* … */ }
 func NewEngine(*Registry, EngineConfig) *Engine
 func (*Engine) Scan(ctx, Target) (Report, error)
 func (*Engine) Detect(ctx, Target, Protocol) (Result, error)
+func (*Engine) Plan(Target) ([]Probe, error)   // v0.11.0: the probes Scan considers; sends nothing
 func (*Engine) Config() EngineConfig
 
 type Report struct {
@@ -208,6 +215,68 @@ func (Report) Matches() []Result
 applies (`ErrNoFingerprinters`); per-protocol failures are in `Results`.
 With `Parallel` and `EarlyStop`, the probes the early stop cancelled are not
 in `Results`, whatever they returned.
+
+`Detect` names its protocol: `Protocols`, `Exclude` and `LikelyOnly` do not
+apply to it, `MaxIntrusiveness` and `Authorize` do. A fingerprinter graded
+above `MaxIntrusiveness` is not called; its result's `Error` is a
+`*RefusedError` (since v0.11.0).
+
+Each probe runs on a goroutine of the engine's own, also in a sequential
+scan, which waits for it: a fingerprinter or a callback that calls
+`runtime.Goexit` ends that goroutine only.
+
+### Decision point and facts
+
+```go
+type Probe struct {
+	Scan, DetectionID string  // keys; empty in Plan's result
+	Target            Target
+	Protocol          Protocol
+	Mode              Mode
+	Intrusiveness, MaxIntrusiveness Intrusiveness
+	Description       string
+}
+type Authorizer func(ctx context.Context, p Probe) error
+
+type RefusedError struct { Protocol Protocol; Addr, By string; Err error } // Is(ErrRefused)
+const RefusedByAuthorize, RefusedByDialer, RefusedByIntrusiveness = "authorize", "dialer", "intrusiveness"
+var ErrRefused, ErrCallbackExited, ErrLateDecision error
+
+type ProbeStage uint8   // ProbeSkipped, ProbeRefused, ProbeStarted, ProbeFinished, ProbeWithdrawn
+type SkipReason uint8   // SkipNotSelected, SkipIntrusiveness, SkipNotLikely, SkipEarlyStop, SkipPortRefused, SkipCancelled
+type ProbeFact struct {
+	Stage       ProbeStage
+	Scan, DetectionID string
+	Target      Target
+	Protocol    Protocol
+	Skip        SkipReason
+	Err         error
+	Matched     bool
+	Confidence  Confidence
+	Duration    time.Duration
+	Counts      ProbeCounts
+}
+type ProbeCounts struct {
+	Connections                              int
+	Written, Read                            uint64
+	Discarded, StrayLimit, ReadLimit, TraceLimit int
+}
+type Anomaly uint8      // AnomalyDiscarded, AnomalyStrayLimit, AnomalyReadLimit, AnomalyTraceLimit
+```
+
+`Authorize` is asked for every probe of `Scan` and `Detect`, after the
+engine's own selection and before the fingerprinter is called: nil allows,
+an error refuses, and so do a panic, `runtime.Goexit`, and an allow after the
+probe's context ended (`ErrLateDecision`). It runs on a goroutine of its own;
+when the context ends before it returns, the probe is refused without
+waiting. A refused probe sends nothing; its result's `Error` is a
+`*RefusedError` wrapping the decision's error, it gets `OnResult` but no
+`OnStart`, and the scan goes on. See [SECURITY.md](SECURITY.md#decision-points)
+for what a decision grants.
+
+`OnProbe` receives the facts of every probe, keyed by `Scan` and
+`DetectionID`; a panic or `runtime.Goexit` in it is ignored, and unset it
+costs nothing. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
 
 An engine keeps no state between scans and has nothing to close. The zero
 `Engine`, a nil `*Engine` and an engine over a nil registry have no
@@ -227,8 +296,9 @@ What crosses the API belongs to one side, and the library keeps to it:
 | `iec104.Framer`, `dnp3.Framer` | variables for compatibility, not to be assigned; the fingerprinters do not read them |
 | `Report`, `Result`, `Identity`, `Fingerprint`, `Exchange` returned by a scan | owned by the caller |
 | `Registry.All()`, `Plan()`, `Protocols()` | owned by the caller: new slices; the fingerprinters in them are shared |
-| `Registry`, `Dialer`, `Observer`, `Logger`, a `Fingerprinter` given to the engine | shared: used by the engine for as long as it is used, from several goroutines with `Parallel`; they must be safe for that |
+| `Registry`, `Dialer`, `Observer`, `Logger`, `Authorize`, `OnProbe`, a `Fingerprinter` given to the engine | shared: used by the engine for as long as it is used, from several goroutines with `Parallel`; they must be safe for that |
 | `Target.TLS` | shared and not modified: a fingerprinter works on a clone |
+| `Probe` given to `Authorize`, `ProbeFact` given to `OnProbe` | values: changing them changes nothing; `Target.TLS` and `ProbeFact.Err` are shared |
 | The input of `iec104.Parse`, `mqtt.ParsePacket`, `mqtt.ParsePublish`, `mqtt.ParseSuback` | borrowed: `APDU.ASDU`, `Packet.Body`, `Publish.Payload` and the SUBACK codes are parts of the input, valid for as long as the caller leaves the input unchanged; `Publish.Topic` is a copy |
 | `dnp3.ParseHeader` | `Header.Data` is owned by the caller: a copy |
 
@@ -249,16 +319,18 @@ func NewSlogLogger(slog.Handler) Logger
 An `Observer` callback runs on the goroutine of its probe with no lock of
 the engine held: it may call the engine, and it may cancel the scan's
 context. A slow callback delays its own probe only. A callback, or a
-`Logger` method, that does not return normally is recovered by the engine,
-in sequential and in parallel scans, and becomes the error of that probe's
-result (a `*DetectError` of operation `observer` or `logger`); the scan goes
-on. A `Logger` that does not return normally also closes that probe's
+`Logger` method, that does not return normally (a panic, or
+`runtime.Goexit`) is recovered by the engine, in sequential and in parallel
+scans, and becomes the error of that probe's result (a `*DetectError` of
+operation `observer` or `logger`; for `runtime.Goexit` it wraps
+`ErrCallbackExited` and `OnResult` is not called); the scan goes on. A `Logger` that does not return normally also closes that probe's
 connection. When `OnStart` does not return normally the fingerprinter is not
 run.
 
 Typed errors: `DetectError`, `TimeoutError`, `ConnectionError`
-(`Refused()`), `InvalidResponseError`, `ProtocolNotFoundError`, and the
-sentinel `ErrNoFingerprinters`. `ClassifyDial` and `ClassifyIO` map transport
+(`Refused()`), `RefusedError`, `InvalidResponseError`, `ProtocolNotFoundError`,
+and the sentinels `ErrNoFingerprinters`, `ErrRefused`, `ErrCallbackExited`
+and `ErrLateDecision`. `ClassifyDial` and `ClassifyIO` map transport
 failures to them; `IsTimeout(err)` reports deadline errors, and every
 `*TimeoutError` matches `context.DeadlineExceeded` with `errors.Is`. See
 [ERRORS.md](ERRORS.md).
