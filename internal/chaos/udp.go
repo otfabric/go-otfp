@@ -4,6 +4,7 @@ package chaos
 
 import (
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -186,13 +187,35 @@ func sendLargest(pc net.PacketConn, to net.Addr) {
 
 // ClosedUDP returns a UDP target on which nothing listens: a connected
 // socket reading from it gets ECONNREFUSED (the ICMP port unreachable).
+//
+// The port stays reserved until the test ends, so that no other socket is
+// given it while it is probed. A released port is given out again: as the
+// probe's own source port, when the probe then reads its own datagram, or
+// to a socket of another test, when the probe reads that socket's datagram
+// or times out; either way it is not refused. It is held by a socket connected
+// to the discard port, 127.0.0.1:9, which sends nothing. Linux and the BSDs,
+// macOS among them, deliver a datagram only to a connected socket whose peer
+// sent it; a probe from any other port finds no socket, and the kernel
+// answers with the ICMP port unreachable. Windows delivers it to the socket
+// and discards it there (Winsock connect: datagrams from another address
+// "will be discarded"), with no ICMP, so on Windows the port is released as
+// before.
 func ClosedUDP(t testing.TB) core.Target {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	loopback := net.IPv4(127, 0, 0, 1)
+	if runtime.GOOS == "windows" {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: loopback})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := pc.LocalAddr()
+		_ = pc.Close()
+		return Target(t, a, core.UDP)
+	}
+	hold, err := net.DialUDP("udp", &net.UDPAddr{IP: loopback}, &net.UDPAddr{IP: loopback, Port: 9})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := pc.LocalAddr()
-	_ = pc.Close()
-	return Target(t, a, core.UDP)
+	t.Cleanup(func() { _ = hold.Close() })
+	return Target(t, hold.LocalAddr(), core.UDP)
 }
