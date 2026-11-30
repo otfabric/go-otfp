@@ -19,8 +19,10 @@ permissions:
   contents: write
 
 jobs:
+  # v3.9.0: the release refuses RELEASE.md notes that a "**Status:** draft"
+  # line marks as a draft; it changes only these two release workflows.
   release-package:
-    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.9.0
     with:
       bump: ${{ inputs.bump }}
       release-name-prefix: go-otfp
@@ -29,7 +31,7 @@ jobs:
 
   release-otprobe-binary:
     needs: release-package
-    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.9.0
     with:
       bump: none
       binary-name: otprobe
