@@ -19,10 +19,14 @@ import (
 //
 // A callback that does not return normally is recovered by the engine, in
 // sequential and in parallel scans, and becomes the error of that probe's
-// result (a *DetectError of operation "observer"); the scan goes on. When
+// result (a *DetectError of operation "observer"); the scan goes on. That
+// holds for a panic and for runtime.Goexit, which ends the goroutine the
+// engine runs the probe on and no other (the error then wraps
+// ErrCallbackExited, and OnResult is not called for that probe). When
 // OnStart does not return normally the fingerprinter is not run: an
 // observer that records every probe before it is sent sees no probe it did
-// not record.
+// not record. A probe that a decision refuses (Authorize, or Engine.Detect
+// above MaxIntrusiveness) gets no OnStart; its result goes to OnResult.
 type Observer interface {
 	// OnStart is called before a fingerprinter runs.
 	OnStart(p Protocol, target Target)
@@ -93,6 +97,20 @@ type EngineConfig struct {
 
 	// Logger receives debug output. Nil is silent.
 	Logger Logger
+
+	// Authorize, when set, decides every probe of Scan and Detect before
+	// the fingerprinter is called, so before anything of the probe is
+	// dialled or sent: see Authorizer. Nil allows every probe the
+	// selection above runs.
+	Authorize Authorizer
+
+	// OnProbe, when set, receives the facts of every probe: skipped,
+	// refused, started, finished and withdrawn (ProbeFact), keyed by the
+	// scan and the attempt. It is called synchronously, on a goroutine of
+	// its own for each fact, and the engine waits for it: it must not
+	// block. A panic or runtime.Goexit in it is ignored; it cannot change
+	// what the engine does. Nil reports nothing and costs nothing.
+	OnProbe func(ProbeFact)
 }
 
 // DefaultEngineConfig returns the configuration the otfp package and the
@@ -130,7 +148,8 @@ type Engine struct {
 
 // NewEngine returns an engine over registry. The engine keeps its own copy
 // of config, the Protocols and Exclude slices included; the registry, the
-// Dialer, the Observer and the Logger are shared with the caller.
+// Dialer, the Observer, the Logger, Authorize and OnProbe are shared with
+// the caller.
 func NewEngine(registry *Registry, config EngineConfig) *Engine {
 	if config.HighConfidenceThreshold <= 0 {
 		config.HighConfidenceThreshold = ConfidenceHigh
@@ -186,15 +205,19 @@ func (e *Engine) Scan(ctx context.Context, target Target) (Report, error) {
 	if e == nil {
 		return Report{}, ErrNoFingerprinters
 	}
-	plan := e.plan(target)
+	plan, skipped := e.plan(target, e.config.OnProbe != nil)
 	if len(plan) == 0 {
 		return Report{}, ErrNoFingerprinters
 	}
+	scan := e.newScan()
+	for _, sk := range skipped {
+		e.skip(scan, target, sk.info, sk.reason)
+	}
 	rep := Report{Target: target, StartedAt: time.Now()}
 	if e.config.Parallel {
-		rep.Results = e.runParallel(ctx, target, plan)
+		rep.Results = e.runParallel(ctx, target, plan, scan)
 	} else {
-		rep.Results = e.runSequential(ctx, target, plan)
+		rep.Results = e.runSequential(ctx, target, plan, scan)
 	}
 	rep.FinishedAt = time.Now()
 	rep.Duration = rep.FinishedAt.Sub(rep.StartedAt)
@@ -204,7 +227,11 @@ func (e *Engine) Scan(ctx context.Context, target Target) (Report, error) {
 }
 
 // Detect runs one protocol's fingerprinter against target, over
-// target.Network.
+// target.Network. It names its protocol, so Protocols, Exclude and
+// LikelyOnly do not apply; MaxIntrusiveness and Authorize do. A
+// fingerprinter graded above MaxIntrusiveness is not called: its result's
+// Error is a *RefusedError (RefusedByIntrusiveness), with a nil error from
+// Detect.
 func (e *Engine) Detect(ctx context.Context, target Target, p Protocol) (Result, error) {
 	if err := target.Validate(); err != nil {
 		return Result{}, err
@@ -216,7 +243,7 @@ func (e *Engine) Detect(ctx context.Context, target Target, p Protocol) (Result,
 	if fp == nil {
 		return Result{}, &ProtocolNotFoundError{Protocol: p}
 	}
-	return e.run(ctx, fp, target), nil
+	return e.run(ctx, fp, target, e.newScan()), nil
 }
 
 func (e *Engine) options() Options {
@@ -224,7 +251,32 @@ func (e *Engine) options() Options {
 		MaxIntrusiveness: e.config.MaxIntrusiveness, Dialer: e.config.Dialer}
 }
 
-func (e *Engine) plan(target Target) []Fingerprinter {
+// newScan returns the identifier of a new Scan or Detect call when a
+// decision point or an observation wants one, and "" otherwise.
+func (e *Engine) newScan() string {
+	if e.config.Authorize == nil && e.config.OnProbe == nil {
+		return ""
+	}
+	return newDetectionID()
+}
+
+// skipped is a fingerprinter the selection left out, for a fact.
+type skipped struct {
+	info   Info
+	reason SkipReason
+}
+
+// skip reports a skipped probe.
+func (e *Engine) skip(scan string, target Target, info Info, reason SkipReason) {
+	if e.config.OnProbe == nil {
+		return
+	}
+	e.fact(ProbeFact{Stage: ProbeSkipped, Scan: scan, Target: target, Protocol: info.Protocol, Skip: reason})
+}
+
+// plan returns the fingerprinters a scan of target considers, in order,
+// and, when facts is set, those of the target's network it leaves out.
+func (e *Engine) plan(target Target, facts bool) ([]Fingerprinter, []skipped) {
 	include := map[Protocol]bool{}
 	for _, p := range e.config.Protocols {
 		include[p] = true
@@ -233,11 +285,22 @@ func (e *Engine) plan(target Target) []Fingerprinter {
 	for _, p := range e.config.Exclude {
 		exclude[p] = true
 	}
-	var out, likely []Fingerprinter
+	var (
+		out, likely []Fingerprinter
+		left        []skipped
+	)
 	for _, fp := range e.registry.Plan(target) {
 		info := fp.Info()
-		if (len(include) > 0 && !include[info.Protocol]) || exclude[info.Protocol] ||
-			info.Intrusiveness > e.config.MaxIntrusiveness {
+		switch {
+		case (len(include) > 0 && !include[info.Protocol]) || exclude[info.Protocol]:
+			if facts {
+				left = append(left, skipped{info, SkipNotSelected})
+			}
+			continue
+		case info.Intrusiveness > e.config.MaxIntrusiveness:
+			if facts {
+				left = append(left, skipped{info, SkipIntrusiveness})
+			}
 			continue
 		}
 		out = append(out, fp)
@@ -246,20 +309,112 @@ func (e *Engine) plan(target Target) []Fingerprinter {
 		}
 	}
 	if e.config.LikelyOnly && len(likely) > 0 {
-		return likely
+		if facts {
+			for _, fp := range out {
+				if info := fp.Info(); !hasPort(info.Ports, target.Port) {
+					left = append(left, skipped{info, SkipNotLikely})
+				}
+			}
+		}
+		return likely, left
 	}
-	return out
+	return out, left
 }
 
-// run executes one fingerprinter and normalises its result. The caller's
-// Observer and Logger are called through callback: see Observer.
-func (e *Engine) run(ctx context.Context, fp Fingerprinter, target Target) Result {
+// run executes one fingerprinter and normalises its result, on a goroutine
+// of the engine's own: a fingerprinter or a callback that calls
+// runtime.Goexit ends that goroutine and not the caller's, and the probe's
+// result records it. The caller's Observer and Logger are called through
+// callback: see Observer.
+func (e *Engine) run(ctx context.Context, fp Fingerprinter, target Target, scan string) Result {
+	a := &attempt{e: e}
+	a.wg.Add(1)
+	go a.run(ctx, fp, target, scan)
+	a.wg.Wait()
+	return a.r
+}
+
+// attempt is one probe on its goroutine.
+type attempt struct {
+	e     *Engine
+	wg    sync.WaitGroup
+	r     Result
+	fact  ProbeFact // the facts' key and stage so far
+	meter *meter    // with OnProbe
+	start time.Time
+	op    string // the step running: what a Goexit is attributed to
+	name  string
+	done  bool
+}
+
+func (a *attempt) run(ctx context.Context, fp Fingerprinter, target Target, scan string) {
+	defer a.wg.Done()
+	defer func() {
+		if a.done {
+			return
+		}
+		// runtime.Goexit in the fingerprinter or in a callback: the
+		// probe's result says so, and its connections were closed by the
+		// deferred calls that ran on the way out.
+		r := a.r
+		x := ErrorResult(r.Protocol, &DetectError{Protocol: r.Protocol, Op: a.op, Err: callbackError{name: a.name, v: ErrCallbackExited}})
+		if r.DetectionID != "" {
+			x.DetectionID = r.DetectionID
+		}
+		if !r.Timestamp.IsZero() {
+			x.Timestamp = r.Timestamp
+		}
+		x.Duration, x.Exchanges = r.Duration, r.Exchanges
+		if x.Duration == 0 && !a.start.IsZero() {
+			x.Duration = time.Since(a.start)
+		}
+		a.r = x
+		a.finished()
+	}()
+	a.probe(ctx, fp, target, scan)
+	a.done = true
+}
+
+// probe runs the steps of one probe, keeping a.r current so that a Goexit
+// in any of them finds what is known.
+func (a *attempt) probe(ctx context.Context, fp Fingerprinter, target Target, scan string) {
+	e := a.e
 	info := fp.Info()
+	a.op, a.name = "detect", "the fingerprinter, or a Dialer or Logger it called,"
+	a.r = Result{Protocol: info.Protocol}
+	var id string
+	if scan != "" {
+		id = newDetectionID()
+		a.r.DetectionID = id
+		a.fact = ProbeFact{Scan: scan, DetectionID: id, Target: target, Protocol: info.Protocol}
+	}
+	opts := e.options()
+	if e.config.OnProbe != nil {
+		a.meter = &meter{}
+		opts.meter = a.meter
+	}
+	if info.Intrusiveness > e.config.MaxIntrusiveness {
+		a.refused(target, &RefusedError{Protocol: info.Protocol, Addr: target.Addr(), By: RefusedByIntrusiveness, Err: errIntrusiveness})
+		return
+	}
+	if e.config.Authorize != nil {
+		if err := e.decide(ctx, e.probe(info, target, scan, id)); err != nil {
+			a.refused(target, err)
+			return
+		}
+	}
 	var r Result
+	a.op, a.name = "observer", "Observer.OnStart"
 	err := e.observe(info.Protocol, "OnStart", func(o Observer) { o.OnStart(info.Protocol, target) })
-	start := time.Now()
+	a.start = time.Now()
 	if err == nil {
-		r, err = e.safeDetect(ctx, fp, target)
+		if e.config.OnProbe != nil {
+			f := a.fact
+			f.Stage = ProbeStarted
+			e.fact(f)
+		}
+		a.op, a.name = "detect", "the fingerprinter, or a Dialer or Logger it called,"
+		r, err = e.safeDetect(ctx, fp, target, opts)
 	}
 	if err != nil {
 		x := ErrorResult(info.Protocol, err)
@@ -269,24 +424,67 @@ func (e *Engine) run(ctx context.Context, fp Fingerprinter, target Target) Resul
 	if r.Protocol == ProtocolUnknown {
 		r.Protocol = info.Protocol
 	}
-	if r.DetectionID == "" {
+	if id != "" {
+		r.DetectionID = id
+	} else if r.DetectionID == "" {
 		r.DetectionID = newDetectionID()
 	}
 	if r.Timestamp.IsZero() {
 		r.Timestamp = time.Now()
 	}
-	r.Duration = time.Since(start)
+	r.Duration = time.Since(a.start)
+	a.r = r
+	a.settle(target, info.Protocol)
+	a.finished()
+}
+
+// refused settles a probe a decision refused: nothing was sent.
+func (a *attempt) refused(target Target, err error) {
+	r := ErrorResult(a.r.Protocol, err)
+	if a.r.DetectionID != "" {
+		r.DetectionID = a.r.DetectionID
+	}
+	a.r = r
+	a.fact.Stage = ProbeRefused
+	if a.e.config.OnProbe != nil {
+		f := a.fact
+		f.Err = err
+		a.e.fact(f)
+	}
+	a.settle(target, r.Protocol)
+}
+
+// settle logs the result and hands it to OnResult.
+func (a *attempt) settle(target Target, p Protocol) {
+	e := a.e
 	if e.config.Logger != nil {
-		if err := callback(info.Protocol, "logger", "Logger.Debugf", func() {
-			e.config.Logger.Debugf("otfp: %s %s: %s", target, info.Protocol.Slug(), r)
+		a.op, a.name = "logger", "Logger.Debugf"
+		r := a.r
+		if err := callback(p, "logger", "Logger.Debugf", func() {
+			e.config.Logger.Debugf("otfp: %s %s: %s", target, p.Slug(), r)
 		}); err != nil {
-			r = failed(r, err)
+			a.r = failed(a.r, err)
 		}
 	}
-	if err := e.observe(info.Protocol, "OnResult", func(o Observer) { o.OnResult(r) }); err != nil {
-		r = failed(r, err)
+	a.op, a.name = "observer", "Observer.OnResult"
+	r := a.r
+	if err := e.observe(p, "OnResult", func(o Observer) { o.OnResult(r) }); err != nil {
+		a.r = failed(a.r, err)
 	}
-	return r
+}
+
+// finished reports the settled result of a probe no decision refused.
+func (a *attempt) finished() {
+	if a.e.config.OnProbe == nil || a.fact.Stage == ProbeRefused {
+		return
+	}
+	f := a.fact
+	f.Stage, f.Err = ProbeFinished, a.r.Error
+	f.Matched, f.Confidence, f.Duration = a.r.Matched, a.r.Confidence, a.r.Duration
+	if a.meter != nil {
+		f.Counts = a.meter.counts()
+	}
+	a.e.fact(f)
 }
 
 // observe calls the Observer, when there is one, through callback.
@@ -319,6 +517,13 @@ type callbackError struct {
 
 func (c callbackError) Error() string { return c.name + " did not return normally: " + toString(c.v) }
 
+// Unwrap returns the value the callback panicked with when it is an error,
+// and ErrCallbackExited for a callback that called runtime.Goexit.
+func (c callbackError) Unwrap() error {
+	err, _ := c.v.(error)
+	return err
+}
+
 // failed returns the error result that replaces r when a callback about r
 // did not return normally: the attempt's identifier, times and trace stay.
 func failed(r Result, err error) Result {
@@ -329,13 +534,13 @@ func failed(r Result, err error) Result {
 
 // safeDetect turns a panicking fingerprinter into an error result so that
 // one broken third-party fingerprinter cannot take a scan down.
-func (e *Engine) safeDetect(ctx context.Context, fp Fingerprinter, target Target) (r Result, err error) {
+func (e *Engine) safeDetect(ctx context.Context, fp Fingerprinter, target Target, opts Options) (r Result, err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			r, err = Result{}, &DetectError{Protocol: fp.Info().Protocol, Op: "detect", Err: panicError{v}}
 		}
 	}()
-	return fp.Detect(ctx, target, e.options())
+	return fp.Detect(ctx, target, opts)
 }
 
 type panicError struct{ v any }
@@ -353,16 +558,16 @@ func toString(v any) string {
 }
 
 // stopAfter reports whether r ends the scan, and if so which protocol may
-// still be refined.
-func (e *Engine) stopAfter(r Result, target Target) (stop bool, refine Protocol) {
+// still be refined and why the others are skipped.
+func (e *Engine) stopAfter(r Result, target Target) (stop bool, refine Protocol, why SkipReason) {
 	if e.config.EarlyStop && r.Matched && r.Confidence >= e.config.HighConfidenceThreshold {
-		return true, r.Protocol
+		return true, r.Protocol, SkipEarlyStop
 	}
 	var ce *ConnectionError
 	if e.config.StopOnRefused && target.Network == TCP && errors.As(r.Error, &ce) && ce.Refused() {
-		return true, ProtocolUnknown
+		return true, ProtocolUnknown, SkipPortRefused
 	}
-	return false, ProtocolUnknown
+	return false, ProtocolUnknown, 0
 }
 
 func (e *Engine) wait(ctx context.Context, i int) bool {
@@ -379,34 +584,48 @@ func (e *Engine) wait(ctx context.Context, i int) bool {
 	}
 }
 
-func (e *Engine) runSequential(ctx context.Context, target Target, plan []Fingerprinter) []Result {
+func (e *Engine) runSequential(ctx context.Context, target Target, plan []Fingerprinter, scan string) []Result {
 	var results []Result
-	stopped, refine := false, ProtocolUnknown
+	stopped, refine, why := false, ProtocolUnknown, SkipReason(0)
 	n := 0
-	for _, fp := range plan {
+	for i, fp := range plan {
 		info := fp.Info()
 		if stopped && (refine == ProtocolUnknown || info.Refines != refine) {
+			e.skip(scan, target, info, why)
 			continue
 		}
 		if !e.wait(ctx, n) {
+			e.cancelled(scan, target, plan[i:])
 			break
 		}
 		n++
-		r := e.run(ctx, fp, target)
+		r := e.run(ctx, fp, target, scan)
 		results = append(results, r)
 		if !stopped {
-			stopped, refine = e.stopAfter(r, target)
+			stopped, refine, why = e.stopAfter(r, target)
 		}
 	}
 	return results
 }
 
-func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerprinter) []Result {
+// cancelled reports the probes a scan did not start because its context
+// ended.
+func (e *Engine) cancelled(scan string, target Target, rest []Fingerprinter) {
+	if e.config.OnProbe == nil {
+		return
+	}
+	for _, fp := range rest {
+		e.skip(scan, target, fp.Info(), SkipCancelled)
+	}
+}
+
+func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerprinter, scan string) []Result {
 	var (
 		mu       sync.Mutex
 		results  []Result
 		wg       sync.WaitGroup
 		stopped  bool
+		why      SkipReason
 		refine   = ProtocolUnknown
 		running  = map[int]context.CancelFunc{} // by plan index
 		infos    = make([]Info, len(plan))
@@ -426,6 +645,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 	}
 	for i, fp := range plan {
 		if !e.wait(ctx, i) {
+			e.cancelled(scan, target, plan[i:])
 			break
 		}
 		if sem != nil {
@@ -434,12 +654,15 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 			case <-ctx.Done():
 			}
 			if ctx.Err() != nil {
+				e.cancelled(scan, target, plan[i:])
 				break
 			}
 		}
 		mu.Lock()
 		if skip(i) {
+			reason := why
 			mu.Unlock()
+			e.skip(scan, target, infos[i], reason)
 			if sem != nil {
 				<-sem
 			}
@@ -456,22 +679,27 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 			if sem != nil {
 				defer func() { <-sem }()
 			}
-			r := e.run(fctx, fp, target)
+			r := e.run(fctx, fp, target, scan)
 
 			mu.Lock()
-			defer mu.Unlock()
 			delete(running, i)
 			if killedBy[i] {
 				// Cancelled by our own early stop: not a result, whatever
 				// the fingerprinter made of the cancellation.
+				mu.Unlock()
+				if e.config.OnProbe != nil {
+					e.fact(ProbeFact{Stage: ProbeWithdrawn, Scan: scan, DetectionID: r.DetectionID,
+						Target: target, Protocol: infos[i].Protocol})
+				}
 				return
 			}
+			defer mu.Unlock()
 			results = append(results, r)
 			if stopped {
 				return
 			}
-			if stop, ref := e.stopAfter(r, target); stop {
-				stopped, refine = true, ref
+			if stop, ref, reason := e.stopAfter(r, target); stop {
+				stopped, refine, why = true, ref, reason
 				// Cancel what is still running, except refinements of
 				// the protocol that just matched.
 				for j, c := range running {

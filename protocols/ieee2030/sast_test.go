@@ -35,14 +35,14 @@ func TestClientHelloLongServerName(t *testing.T) {
 
 // The dcap handshake keeps the fingerprinting TLS configuration.
 func TestDcapTLSConfig(t *testing.T) {
-	cfg := dcapConfig("utility.example")
+	cfg := dcapConfig(nil, "utility.example")
 	if !cfg.InsecureSkipVerify || cfg.MinVersion != tls.VersionTLS12 || cfg.ServerName != "utility.example" || cfg.GetClientCertificate == nil {
 		t.Fatalf("%+v", cfg)
 	}
 	if c, err := cfg.GetClientCertificate(nil); err != nil || len(c.Certificate) != 0 {
 		t.Fatalf("%v %v", c, err)
 	}
-	if dcapConfig("10.0.0.5").ServerName != "" {
+	if dcapConfig(nil, "10.0.0.5").ServerName != "" {
 		t.Fatal("ServerName set for an IP address")
 	}
 }

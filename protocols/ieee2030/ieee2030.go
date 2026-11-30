@@ -148,10 +148,16 @@ func (f *Fingerprinter) scoreFlight(b *fpx.Builder, fl flight) {
 	}
 }
 
-// dcapConfig is the fingerprinting TLS configuration (see tlsx) that
-// presents no client certificate.
-func dcapConfig(serverName string) *tls.Config {
+// dcapConfig is the TLS configuration of the /dcap handshake: a clone of
+// the caller's Target.TLS, which keeps its verification, or, when there is
+// none, the fingerprinting configuration (see tlsx); either way it presents
+// no client certificate.
+func dcapConfig(caller *tls.Config, serverName string) *tls.Config {
 	cfg := tlsx.Fingerprint()
+	if caller != nil {
+		cfg = caller.Clone()
+	}
+	cfg.Certificates = nil
 	cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		return &tls.Certificate{}, nil // present no certificate
 	}
@@ -169,10 +175,14 @@ func (f *Fingerprinter) readDcap(ctx context.Context, b *fpx.Builder, target cor
 		return nil
 	}
 	defer conn.Close() //nolint:errcheck
-	tc := tls.Client(conn, dcapConfig(serverName))
+	tc := tls.Client(conn, dcapConfig(target.TLS, serverName))
 	hctx, cancel := context.WithTimeout(ctx, target.EffectiveTimeout())
 	err = tc.HandshakeContext(hctx)
 	cancel()
+	if _, unverified := errors.AsType[*tls.CertificateVerificationError](err); unverified {
+		b.Evidence("server certificate not verified with the target's TLS configuration: GET /dcap not sent")
+		return nil
+	}
 	if err != nil {
 		b.Evidence("TLS handshake without a client certificate refused")
 		return nil

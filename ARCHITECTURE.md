@@ -46,7 +46,15 @@ it, sorts the results and picks the best.
   fingerprinter becomes an error result instead of taking the scan down. The
   `Observer` and `Logger` receive progress without affecting results; a
   callback of theirs that does not return normally is recovered the same
-  way and becomes the error of that probe's result.
+  way and becomes the error of that probe's result. Each probe runs on a
+  goroutine of the engine's own, which the scan waits for, so that
+  `runtime.Goexit` in a fingerprinter or a callback ends that probe only.
+- **Decision and facts** — `Authorize` is asked for each probe after the
+  plan and before the fingerprinter is called, on a goroutine of its own;
+  `OnProbe` receives a typed fact at each stage of a probe, on a goroutine of
+  its own that the probe waits for. With `OnProbe` set, `Options` carries a
+  meter: `Options.Dial` wraps each connection to count its octets, and
+  `wire.Session` notes the anomalies it tolerates (`Options.Note`).
 
 `best()` chooses the matched result with the highest confidence; among equal
 confidences a refining protocol beats the one it refines.

@@ -3,6 +3,43 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.11.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.10.0
+
+The application decides every probe before it is sent and receives typed facts of each one (otfabric/engineering policy 1.7: SEC-R02 application-defined enforcement, OBS-R02 security-relevant facts). A fingerprinter or callback that calls `runtime.Goexit` ends its probe only. IEEE 2030.5 keeps the verification of the caller's TLS configuration. `otprobe` is unchanged and still built on go-otfp v0.10.0.
+
+### Breaking
+
+- **`Engine.Detect` applies `MaxIntrusiveness`.** A fingerprinter graded above the engine's `MaxIntrusiveness` is no longer called; its result's `Error` is a `*core.RefusedError` (`By` `"intrusiveness"`), with a nil error from `Detect`. Before, `Detect` called it with the passive options, against what `Options.MaxIntrusiveness` documents; the built-in read-only fingerprinters (SunSpec, Sparkplug B) then sent nothing and returned a no-match, a fingerprinter of an application's own could send. A consumer that calls `Detect` for SunSpec or Sparkplug B under a passive configuration now sees an error result instead of a no-match; `otprobe` does not call `Detect`, and `Scan` is unchanged.
+- **Each probe runs on a goroutine of the engine.** Sequential scans now run each probe on a goroutine of their own and wait for it, as parallel scans did. A fingerprinter, `Observer`, `Logger` or `Dialer` that calls `runtime.Goexit` (a test's `t.FailNow`) ends that probe with an error that wraps `core.ErrCallbackExited`, and the scan goes on; before, it ended the caller's goroutine in a sequential scan and dropped the probe's result in a parallel one, although the documentation said that a callback that does not return normally becomes the probe's error. `OnResult` is not called for such a probe. A callback must not rely on running on the goroutine that called `Scan`; the only consumer, `otprobe`, does not (its `--debug` observer writes to stderr, as it does under `--parallel`).
+- **IEEE 2030.5: a `Target.TLS` that verifies is honoured.** The fingerprinter's GET /dcap handshake starts from a clone of `Target.TLS`, as `Target.TLS` documents, presenting no client certificate; before, it always used a configuration that does not verify. With a configuration that verifies, a server whose certificate does not verify gets no GET /dcap: the evidence says so and the result rests on the TLS flight. With `tls://`, `otprobe --tls` or no `Target.TLS` nothing changes.
+
+### Added
+
+- `core.EngineConfig.Authorize` (`core.Authorizer`) and `core.Probe`: a decision per probe of `Scan` and `Detect`, asked after the engine's selection and before the fingerprinter is called. An error refuses; so do a panic, `runtime.Goexit` and an allow after the probe's context ended (`core.ErrLateDecision`); a decision still pending when the context ends refuses without being waited for. A refused probe sends nothing and has a `*core.RefusedError` as its result's error.
+- `core.RefusedError`, `core.ErrRefused`, `core.RefusedByAuthorize`, `RefusedByDialer`, `RefusedByIntrusiveness`, `core.ErrCallbackExited`. A `Dialer` that refuses returns an error wrapping `core.ErrRefused`; `core.ClassifyDial` then reports a `*core.RefusedError` instead of a `*core.ConnectionError`.
+- `core.Engine.Plan`: the probes a scan considers, in order, without sending anything (a dry run).
+- `core.EngineConfig.OnProbe` and `core.ProbeFact`, `ProbeStage` (skipped, refused, started, finished, withdrawn), `SkipReason`, `ProbeCounts` (connections, octets written and read, discarded datagrams, stray, read and trace bounds reached), `core.Anomaly` and `core.Options.Note`: typed facts of every probe, keyed by the scan and the attempt (`Probe.DetectionID` = `Result.DetectionID`). A panic or `runtime.Goexit` in `OnProbe` is ignored; unset it costs nothing.
+
+### Changed
+
+- `core.Options.Dial` closes a connection the `Dialer` returns after the context ended and fails with the context's error, so nothing is sent on it (the built-in fingerprinters already sent nothing; a fingerprinter of an application's own could).
+- The cause of a callback's error unwraps to the value it panicked with when that is an error.
+- With `Authorize` or `OnProbe` set, a result's `DetectionID` is the engine's, the one the decision and the facts carry.
+- The engine's own path makes two more allocations per probe (the probe's goroutine): 4 per `Detect` and 12 per one-probe `Scan` with go1.27.4 (were 2 and 10); `TestUnsetPathAllocationBudget` pins them.
+- SECURITY.md: decision points, failures, grants, identity and TLS. OBSERVABILITY.md: probe facts and `runtime.Goexit`. LIMITATIONS.md: what the decision points and facts do not cover (no callback per step, direct fingerprinter calls, no `otprobe --dry-run`). API.md, ERRORS.md, ARCHITECTURE.md, TESTING.md, docs/FEATURE-STATUS.md and docs/api describe the changes.
+- Policy pin 1.7 (`.otfabric/policy.yaml`, otfabric-policy v1.7.0 in docs.yml, AGENTS.md).
+
+### Tests
+
+- `core`: `TestAuthorizeFailureNeverGrants` (error, panic, `runtime.Goexit`; sequential and parallel; a loopback listener sees nothing), `TestAuthorizeLateAllowRefuses`, `TestAuthorizeSeesTheProbe`, `TestDetectHonoursMaxIntrusiveness`, `TestPlanSendsNothing`, `TestDialerRefusal`, `TestDialLateAllowRefuses`, `TestRefusedErrorText`, `TestGoexitEndsOneProbeOnly` (`OnStart`, `OnResult`, `Logger`, fingerprinter), `TestProbeFactsOfAScan`, `TestProbeFactsOfACancelledScan`, `TestOnProbeCannotChangeAnOutcome`, `TestProbeCountsAndNote`, `TestStageAndReasonStrings`, `TestUnsetPathAllocationBudget`.
+- `internal/wire`: `TestSessionNotesAnomalies`. `protocols/ieee2030`: `TestDcapKeepsTheCallersVerification`, `TestDcapConfigFromTheCaller`.
+- `e2e`: `TestRefuseAllSweep` (every built-in fingerprinter, IEC 104 with `StartDT`, identify mode with read-only probes, through `Plan`, `Scan` and `Detect`, refused by error, panic and `runtime.Goexit`, sequential and parallel: no connection, octet or datagram reaches a loopback TCP and UDP port), `TestRefusingDialerSweep`, `TestAuthorizeAgainstDevices` (the in-repo devices on loopback, facts joined to results).
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-11-15

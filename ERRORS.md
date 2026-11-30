@@ -14,6 +14,7 @@ result; the second is a typed error.
 | a hint | false | in (0, threshold) | nil |
 | not this protocol | false | 0 | nil |
 | could not decide | false | 0 | a typed error below |
+| refused: nothing sent | false | 0 | `*RefusedError` (since v0.11.0) |
 
 In a `Report`, a per-protocol failure never fails the whole scan: it is
 recorded in that result's `Error` field, and `Scan` itself returns an error
@@ -28,7 +29,7 @@ character or `/`; a `Port` outside 1..65535; a negative `Timeout`; an unknown
 space or a control character.
 
 A fingerprinter's error is **always a transport error** — `TimeoutError`,
-`ConnectionError` or `DetectError`. A peer that closes the connection, sends
+`ConnectionError` or `DetectError` — or a `RefusedError` from its `Dialer`. A peer that closes the connection, sends
 garbage or a reply that does not frame as the protocol is a NoMatch with a
 nil error, never an error: it was reachable and is simply not this protocol.
 The end-to-end fuzz targets and the hostile-server tests enforce this for
@@ -64,6 +65,28 @@ protocol and, where relevant, the address and operation.
   - `"observer"`, `"logger"`: a callback of the caller's `Observer`, or its
     `Logger`, did not return normally; the cause names the method.
   - `"detect"`: the fingerprinter itself did not return normally.
+
+  A callback, a `Dialer` or a fingerprinter that called `runtime.Goexit`
+  (since v0.11.0 the probe's goroutine is the engine's, and only it ends)
+  has a cause that matches `ErrCallbackExited` with `errors.Is`; for
+  `"detect"` the cause names the fingerprinter, or a `Dialer` or `Logger` it
+  called.
+- **`RefusedError`** — a decision refused a probe, or one connection of it,
+  before anything was sent on it (since v0.11.0). It matches `ErrRefused`
+  with `errors.Is`, and `Unwrap` returns the decision's error. `By` names
+  the decision:
+  - `"authorize"`: `EngineConfig.Authorize` returned an error (wrapped), or
+    did not return normally (a panic; `runtime.Goexit`, `ErrCallbackExited`),
+    or had not allowed the probe when its context ended, also when it
+    allowed afterwards (`ErrLateDecision`, together with the context's
+    error: `errors.Is(err, context.Canceled)` or
+    `context.DeadlineExceeded`);
+  - `"dialer"`: the `Dialer` returned an error that wraps `ErrRefused`;
+  - `"intrusiveness"`: `Engine.Detect` of a fingerprinter graded above
+    `MaxIntrusiveness`.
+
+  A refusal is not a connection failure: `StopOnRefused` does not stop on
+  it, and the CLI does not use the decision points.
 - **`InvalidResponseError`** — a reply that was recognisably the protocol but
   malformed. Fingerprinters use it only where the distinction matters; most
   wrong replies are a plain non-match.
@@ -90,10 +113,13 @@ its own I/O, and the helpers `core.ClassifyDial(protocol, addr, err)` and
 `core.IsTimeout(err)` reports whether an error is a deadline/timeout.
 
 A custom `Dialer`'s error goes through `core.ClassifyDial` like any dial
-failure: a timeout becomes `*TimeoutError`, anything else
-`*ConnectionError`, and both wrap it, so `errors.Is` / `errors.As` reach,
+failure: an error that wraps `ErrRefused` becomes `*RefusedError` (one that
+is a `*RefusedError` stays as it is), a timeout `*TimeoutError`, anything
+else `*ConnectionError`, and all wrap it, so `errors.Is` / `errors.As` reach,
 for example, an allowlist's refusal. A `Dialer` that returns neither a
-connection nor an error fails with `dialer returned no connection`.
+connection nor an error fails with `dialer returned no connection`; one
+that returns a connection after the context ended has it closed, and the
+dial fails with the context's error.
 
 ## In the CLI
 

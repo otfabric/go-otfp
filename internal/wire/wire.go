@@ -103,6 +103,7 @@ type Session struct {
 	leftLen uint64 // their octets
 	pending []byte // bytes read past the end of the last frame
 	idle    time.Duration
+	opts    core.Options // for Note: the anomalies of the probe's facts
 	// Retries is the number of retransmissions of a UDP request when no
 	// response arrives (default 1).
 	Retries int
@@ -152,7 +153,7 @@ func newSession(ctx context.Context, p core.Protocol, addr string, conn net.Conn
 	s := &Session{
 		ctx: ctx, proto: p, addr: addr, conn: conn, udp: udp, timeout: timeout,
 		trace: opts.Trace, log: opts.Log(), Retries: 1,
-		idle: max(250*time.Millisecond, timeout/4),
+		idle: max(250*time.Millisecond, timeout/4), opts: opts,
 	}
 	// Unblock pending I/O when the scan is cancelled. Every operation also
 	// re-checks the context after arming its own deadline (see arm), since
@@ -267,6 +268,7 @@ func (s *Session) keep(label string, probe, resp []byte) {
 	if len(s.ex) >= MaxExchanges || n > MaxTraceBytes-s.exBytes {
 		s.left++
 		s.leftLen += uint64(n)
+		s.opts.Note(core.AnomalyTraceLimit)
 		return
 	}
 	s.exBytes += n
@@ -412,6 +414,10 @@ func (s *Session) ReadUntil(frame Framer, max int, deadline time.Time) ([]byte, 
 			return buf, nil
 		}
 	}
+	if frame != nil {
+		// The bound, and no whole frame within it.
+		s.opts.Note(core.AnomalyReadLimit)
+	}
 	return buf, nil
 }
 
@@ -441,6 +447,7 @@ func (s *Session) udpRoundTrip(probe []byte, max int, classify func([]byte) Verd
 	// reports whether the round trip goes on listening.
 	stray := func(dg []byte) bool {
 		strays++
+		s.opts.Note(core.AnomalyDiscarded)
 		if strays <= maxStraysLogged {
 			s.Record("discarded", nil, dg)
 		} else {
@@ -455,6 +462,7 @@ func (s *Session) udpRoundTrip(probe []byte, max int, classify func([]byte) Verd
 	}()
 	// ended is the outcome once MaxStrays datagrams were not the answer.
 	ended := func() ([]byte, error) {
+		s.opts.Note(core.AnomalyStrayLimit)
 		if hasForeign {
 			return foreign, nil
 		}
@@ -491,6 +499,10 @@ func (s *Session) udpRoundTrip(probe []byte, max int, classify func([]byte) Verd
 				break // retransmit
 			}
 			dg := buf[:n]
+			if n == len(buf) {
+				// The datagram filled the buffer: it may have been cut.
+				s.opts.Note(core.AnomalyReadLimit)
+			}
 			v := Answer
 			switch {
 			case n == 0:

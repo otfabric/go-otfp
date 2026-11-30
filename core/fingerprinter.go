@@ -50,6 +50,10 @@ type Options struct {
 	// Dialer opens the connections of the attempt; nil uses net.Dialer
 	// with the target's timeout. Fingerprinters dial through Options.Dial.
 	Dialer Dialer
+
+	// meter counts what the probe's connections carry, for
+	// EngineConfig.OnProbe; nil otherwise.
+	meter *meter
 }
 
 // Log returns the logger, never nil.

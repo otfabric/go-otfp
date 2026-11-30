@@ -39,8 +39,13 @@ type Target struct {
 	// TLS, when non-nil, makes TCP fingerprinters run over TLS with this
 	// configuration: Modbus/TCP Security, IEC 62351-3 for IEC 104 and
 	// DNP3, EtherNet/IP over TLS, OCPP over wss://, OpenADR over HTTPS.
-	// ServerName defaults to Host. Fingerprinters that negotiate TLS
-	// themselves (IEEE 2030.5) start from a clone of it.
+	// ServerName defaults to Host. Its verification applies: with a
+	// configuration that verifies, a fingerprinter sends nothing over a
+	// connection whose server certificate does not verify. IEEE 2030.5
+	// first reads the server's plaintext TLS flight to its own ClientHello,
+	// which verifies nothing, and makes its GET /dcap over a handshake
+	// with a clone of this configuration that presents no client
+	// certificate. ParseTarget's tls:// scheme does not verify.
 	TLS *tls.Config
 
 	// Path, when set, overrides the WebSocket path OCPP tries first. The
