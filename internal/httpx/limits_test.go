@@ -4,6 +4,7 @@ package httpx
 
 import (
 	"context"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -36,13 +37,26 @@ func TestLimits(t *testing.T) {
 		{"a megabyte of header", "HTTP/1.1 200 OK\r\nX: " + megabyte, -1},
 	}
 	for _, tc := range cases {
-		response := []byte(tc.response) // converted here: the allocation count below is the process's
-		target := testsrv.TCP(t, func([]byte) ([]byte, bool) { return response, true })
+		// The allocation count below is the process's, the fake peer's
+		// included: the peer's allocations (the response, its read buffer,
+		// its goroutine) are made before the count starts, not whenever the
+		// scheduler happens to run the peer. Within the count the peer only
+		// reads the request into that buffer and writes the response.
+		response := []byte(tc.response)
+		ready := make(chan struct{})
+		target := testsrv.Raw(t, func(c net.Conn) {
+			buf := make([]byte, 4096)
+			close(ready)
+			if _, err := c.Read(buf); err == nil {
+				_, _ = c.Write(response)
+			}
+		})
 		target.Timeout = time.Second
 		s, err := wire.Dial(context.Background(), core.ProtocolOpenADR, target, core.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
+		<-ready
 		var resp *Response
 		allocated := fuzzkit.Allocated(func() { resp, err = Request(s, "get", "GET", "h", "/", nil, maxBody) })
 		_ = s.Close()

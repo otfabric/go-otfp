@@ -105,20 +105,24 @@ func TestRoundTripUDPAccept(t *testing.T) {
 }
 
 // An ICMP port unreachable fails the exchange at once as a refused
-// connection, not as a timeout.
+// connection, not as a timeout: within the first receive window, before
+// any retransmission. The windows are long, so that only waiting one out,
+// not a test process the scheduler holds back, exceeds the bound; a
+// refusal on loopback takes microseconds.
 func TestDatagramPortUnreachable(t *testing.T) {
 	target := chaos.ClosedUDP(t)
-	target.Timeout = time.Second
+	target.Timeout = 10 * time.Second
 	s := dial(t, target, core.Options{})
 	defer func() { _ = s.Close() }()
+	window := target.Timeout / time.Duration(1+s.Retries)
 	start := time.Now()
 	_, err := s.RoundTripDatagram("probe", []byte("probe"), 64, verdict)
 	var ce *core.ConnectionError
 	if !errors.As(err, &ce) || !ce.Refused() {
 		t.Fatalf("%T %v", err, err)
 	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("took %v", d)
+	if d := time.Since(start); d >= window {
+		t.Fatalf("took %v, the first receive window is %v", d, window)
 	}
 }
 
