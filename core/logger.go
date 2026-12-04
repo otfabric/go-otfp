@@ -9,11 +9,13 @@ import (
 )
 
 // Logger receives debug and diagnostic output. Logging is silent by
-// default. Methods are called synchronously and must not block; with
+// default. Methods are called synchronously on the goroutine of the probe
+// that logs, with no lock of the engine held, and should not block; with
 // EngineConfig.Parallel they are called from several goroutines at once. A
 // method that does not return normally is recovered where the engine and
 // the fingerprinters call it, and becomes the error of that probe's result
-// (a *DetectError).
+// (a *DetectError). A method still running when the scan's context ends is
+// abandoned like an Observer callback (see Observer).
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)

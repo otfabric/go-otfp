@@ -3,6 +3,38 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.12.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.11.1
+
+The engine waits for application code only until the probe's context ends, and counts what it stops waiting for (otfabric/engineering policy 1.9, CONC-R01 and CONC-R02). No exported identifier is removed or changed; the additions are listed below. `otprobe` is unchanged and still built on go-otfp v0.11.0.
+
+### Changed
+
+- **`Scan` and `Detect` return when the probe's context ends.** Before, they waited for a fingerprinter, `Dialer`, `Observer` callback, `Logger` method or `OnProbe` call until it returned, however long after the context ended. Now such a call is abandoned: the probe's result is a `*core.DetectError` whose cause wraps `core.ErrAbandoned` and the context's error (an `Authorize` decision still pending refuses with `ErrLateDecision`, as before, but is now counted too). The abandoned call keeps running; nothing it returns later is reported (`OnResult` is not called, and the one `ProbeFinished` fact is the abandoned one). A context that never ends is waited for, as before.
+- **Facts that follow the end of a scan's context are not waited for.** The abandoned probe's `ProbeFinished` and the `SkipCancelled` skips are delivered on a goroutine of their own and can reach `OnProbe` after `Scan` returned.
+- **A probe whose context ended before it started is not started.** Its result is a `*core.DetectError` with the context's error, and its fact a `ProbeSkipped` with `SkipCancelled`; with `Authorize` set it is refused with `ErrLateDecision` without asking, as before.
+
+### Added
+
+- `core.EngineConfig.MaxAbandoned` (`core.DefaultMaxAbandoned`, 64): the number of abandoned calls an engine lets run, across its scans, before it refuses new probes at once, without calling any application code: a `*core.RefusedError` with `By` `core.RefusedByCapacity` and cause `core.ErrCapacity`. Facts are dropped at that bound and counted.
+- `core.Engine.Stats` and `core.EngineStats`: the abandoned calls still running, the probes refused at capacity, the facts dropped, and the panics recovered from error methods in parallel scans.
+- `core.ErrAbandoned`, `core.ErrCapacity`, `core.RefusedByCapacity`.
+
+### Fixed
+
+- **An `Info` that calls its registry no longer deadlocks it.** `Registry` keeps each fingerprinter's `Info` from `Register`, called with no lock held, and calls no `Info` under its lock.
+- **A parallel scan inspects a probe's error outside its lock.** The methods of an error a fingerprinter returns no longer run while the scan's lock is held, so a slow one delays only its own probe.
+- **A panicking error method of a probe's result no longer ends the process.** In a parallel scan, a method of a probe's error that panics while the engine inspects it (`StopOnRefused`) is recovered: the result is kept, the scan goes on, and the panic is counted (`EngineStats.RecoveredPanics`) and given to `Logger.Errorf` with its stack. In a sequential scan the panic reaches the caller of `Scan`, on whose goroutine it happens; `Detect` does not inspect the error.
+
+### Documentation
+
+- Requirement 9 contracts on `Authorizer`, `EngineConfig.OnProbe`, `Observer`, `Logger`, `Registry` and `Engine.Scan`; OBSERVABILITY.md "Waiting for hooks, and what is abandoned"; ERRORS.md `ErrAbandoned` and `"capacity"`; TESTING.md "Callback isolation" (C1 to C12).
+- otfabric/engineering policy 1.9 (was 1.7); the policy checker v1.9.0.
+
+---
+
 ## v0.11.1
 
 **Date:** 2026-11-30

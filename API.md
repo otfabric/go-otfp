@@ -190,6 +190,7 @@ type EngineConfig struct {
 	Logger                  Logger
 	Authorize               Authorizer      // v0.11.0: decides each probe before it is sent
 	OnProbe                 func(ProbeFact) // v0.11.0: typed facts of every probe
+	MaxAbandoned            int             // v0.12.0: abandoned calls before new probes are refused
 }
 func DefaultEngineConfig() EngineConfig  // early stop, stop on refused, read-only
 func SafeEngineConfig() EngineConfig     // + passive only, likely-first, 250ms pacing
@@ -200,6 +201,14 @@ func (*Engine) Scan(ctx, Target) (Report, error)
 func (*Engine) Detect(ctx, Target, Protocol) (Result, error)
 func (*Engine) Plan(Target) ([]Probe, error)   // v0.11.0: the probes Scan considers; sends nothing
 func (*Engine) Config() EngineConfig
+func (*Engine) Stats() EngineStats              // v0.12.0
+
+type EngineStats struct {                       // v0.12.0
+	Abandoned                       int    // calls stopped waiting for, still running
+	RefusedAtCapacity, DroppedFacts uint64
+	RecoveredPanics                 uint64 // error methods that panicked in a parallel scan
+}
+const DefaultMaxAbandoned = 64                  // v0.12.0
 
 type Report struct {
 	Target     Target
@@ -225,6 +234,23 @@ Each probe runs on a goroutine of the engine's own, also in a sequential
 scan, which waits for it: a fingerprinter or a callback that calls
 `runtime.Goexit` ends that goroutine only.
 
+Since v0.12.0 the engine waits for application code of a probe (the
+fingerprinter, a `Dialer`, the `Observer`, the `Logger`, `Authorize`,
+`OnProbe`) only until the probe's context ends: `Scan` and `Detect` then
+return, and the probe's result is an error that wraps `ErrAbandoned` and the
+context's error (a pending `Authorize` refuses, `ErrLateDecision`). Code
+still running is abandoned: it is not interrupted, nothing it returns later
+is reported, and it counts in `Stats().Abandoned` until it returns. With
+`MaxAbandoned` such calls running, new probes are refused at once, without
+calling any application code (`RefusedByCapacity`, `ErrCapacity`), and
+facts are dropped and counted. A context that never ends is waited for, as
+before. A probe whose context ended before it started is not started.
+
+In a parallel scan, a method of a probe's error that panics while the
+engine inspects it (`StopOnRefused`) is recovered, counted
+(`RecoveredPanics`) and reported to the `Logger` with its stack; the result
+is kept. In a sequential scan that panic reaches the caller of `Scan`.
+
 ### Decision point and facts
 
 ```go
@@ -240,7 +266,9 @@ type Authorizer func(ctx context.Context, p Probe) error
 
 type RefusedError struct { Protocol Protocol; Addr, By string; Err error } // Is(ErrRefused)
 const RefusedByAuthorize, RefusedByDialer, RefusedByIntrusiveness = "authorize", "dialer", "intrusiveness"
+const RefusedByCapacity = "capacity"            // v0.12.0
 var ErrRefused, ErrCallbackExited, ErrLateDecision error
+var ErrAbandoned, ErrCapacity error             // v0.12.0
 
 type ProbeStage uint8   // ProbeSkipped, ProbeRefused, ProbeStarted, ProbeFinished, ProbeWithdrawn
 type SkipReason uint8   // SkipNotSelected, SkipIntrusiveness, SkipNotLikely, SkipEarlyStop, SkipPortRefused, SkipCancelled
@@ -276,7 +304,9 @@ for what a decision grants.
 
 `OnProbe` receives the facts of every probe, keyed by `Scan` and
 `DetectionID`; a panic or `runtime.Goexit` in it is ignored, and unset it
-costs nothing. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
+costs nothing. It is waited for until the probe's context ends; facts that
+follow the end of the context are delivered without being waited for, and
+may arrive after `Scan` returns. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
 
 An engine keeps no state between scans and has nothing to close. The zero
 `Engine`, a nil `*Engine` and an engine over a nil registry have no
@@ -329,8 +359,8 @@ run.
 
 Typed errors: `DetectError`, `TimeoutError`, `ConnectionError`
 (`Refused()`), `RefusedError`, `InvalidResponseError`, `ProtocolNotFoundError`,
-and the sentinels `ErrNoFingerprinters`, `ErrRefused`, `ErrCallbackExited`
-and `ErrLateDecision`. `ClassifyDial` and `ClassifyIO` map transport
+and the sentinels `ErrNoFingerprinters`, `ErrRefused`, `ErrCallbackExited`,
+`ErrLateDecision`, `ErrAbandoned` and `ErrCapacity`. `ClassifyDial` and `ClassifyIO` map transport
 failures to them; `IsTimeout(err)` reports deadline errors, and every
 `*TimeoutError` matches `context.DeadlineExceeded` with `errors.Is`. See
 [ERRORS.md](ERRORS.md).
