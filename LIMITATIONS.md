@@ -84,6 +84,16 @@ What the application can decide and observe, and where that ends
   consider; `otprobe` has no flag for it yet.
 - **No deadline of its own** for a decision: `Authorize` runs until it
   returns or the scan's context ends.
+- **`runtime.Goexit` in a probe's error.** A parallel scan
+  (`EngineConfig.Parallel`) inspects each probe's error (`StopOnRefused`) on
+  the probe's goroutine (`runParallel`, core/engine.go:874). If an `As`,
+  `Is` or `Unwrap` method of that error calls `runtime.Goexit`, the
+  goroutine ends and the probe's result is lost: it is not in
+  `Report.Results` and cannot stop the scan. The scan neither crashes nor
+  hangs. A panic in the same place is recovered and counted
+  (`EngineStats.RecoveredPanics`, since v0.12.0); a `Goexit` is not counted.
+  The error methods of an application's errors must not call
+  `runtime.Goexit`.
 
 ## Effect on the target
 
