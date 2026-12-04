@@ -61,7 +61,8 @@ engine counts it until it returns. `Engine.Stats()` reports:
 | `Abandoned` | calls the engine stopped waiting for that have not returned |
 | `RefusedAtCapacity` | probes refused because `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"` |
 | `DroppedFacts` | `ProbeFact`s not given to `OnProbe` because the engine was at capacity |
-| `RecoveredPanics` | methods of a probe's error that panicked while a parallel scan inspected them; each is also given to `Logger.Errorf` with its stack |
+| `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack |
+| `ExitedErrorMethods` | methods of a probe's error that called `runtime.Goexit` while a scan inspected them (v0.13.0); the probe's result is kept |
 
 Facts that follow the end of a scan's context (the abandoned probe's
 `ProbeFinished`, the `SkipCancelled` skips) are delivered without being
