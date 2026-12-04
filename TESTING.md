@@ -35,7 +35,7 @@ Chaos and safety tests run in the unit and end-to-end tiers, with no extra prere
 
 ## Lifecycle contracts
 
-The long-lived types are `core.Engine`, the internal `wire.Session` and the exported `mqtt.Client`, which wraps a session. An engine keeps no state between scans and has no `Close`; it runs each probe on a goroutine of its own, also in a sequential scan, and joins it before the probe's result is used and before `Scan` returns. A session, and so a client, belongs to one `Detect` call and one goroutine. There is no server, no reconnect, no queue and no background reader. The rows are those of the organisation's contract test matrix (lifecycle standard, L1 to L16).
+The long-lived types are `core.Engine`, the internal `wire.Session` and the exported `mqtt.Client`, which wraps a session. An engine keeps no state between scans and has no `Close`; it runs each probe on a goroutine of its own, also in a sequential scan, and joins it before the probe's result is used and before `Scan` returns, unless the probe's context ends first: then it abandons the probe, counts it until it returns (`Engine.Stats`) and reports nothing it returns later. A session, and so a client, belongs to one `Detect` call and one goroutine. There is no server, no reconnect, no queue and no background reader. The rows are those of the organisation's contract test matrix (lifecycle standard, L1 to L16).
 
 | Row | Applies | Tests |
 |---|---|---|
@@ -56,6 +56,25 @@ The long-lived types are `core.Engine`, the internal `wire.Session` and the expo
 | L14 Failure during construction | MUST: every connection is closed and nothing stays on the caller's context | `core` `TestOptionsDialClosesConnWithError`, `TestOptionsDialErrors`; `internal/wire` `TestTLSFailures`, `TestDialFails`; `e2e` `TestEngineClosesEveryDialedConnection`, `TestNoGoroutineLeaks`, `TestScanLeavesNothingOnTheCallersContext` |
 | L15 Shutdown | n/a: no graceful shutdown | |
 | L16 Close racing reconnect | n/a: no reconnect | |
+
+## Callback isolation
+
+The rows C1 to C12 of otfabric/engineering `standards/concurrency.md` (callback regression evidence), for the application code the engine runs: the fingerprinter, the `Dialer`, the `Observer`, the `Logger`, `Authorize`, `OnProbe`, `Fingerprinter.Info` and the methods of the errors a fingerprinter returns. The `core` tests are in `core/isolation_test.go` unless another file is named; each that could hang has a bound.
+
+| Row | Applies | Tests, or the reason it does not apply |
+|---|---|---|
+| C1 A callback blocks indefinitely | yes | `TestC01BlockingCallbackEndsAtTheContext`: `OnStart`, `OnResult`, the `Logger`, `OnProbe`, `Authorize` and a fingerprinter that block and ignore cancellation; another probe of the same engine completes meanwhile, `Detect` returns when its context ends with an error wrapping `ErrAbandoned` and the context's error (a refusal for `Authorize`), the call stays counted until it returns, and no goroutine remains. `TestC01DialerIgnoringItsContext`; `TestSlowObserverDelaysItsOwnProbeOnly` |
+| C2 A callback re-enters the API that called it | yes | `TestC02InfoReentersTheRegistry`: an `Info` that calls `Register` and `Get` on its own registry; `Register`, `Get` and `Detect` return. `TestObserverCallsTheEngine` (L9) |
+| C3 A callback calls another API of the library | yes | `TestC03ErrorMethodsRunOutsideTheScanLock`: in a parallel scan an error method that blocks does not hold up the inspection of another probe's error. `TestObserverCallsTheEngine` |
+| C4 A callback calls `Close` | n/a | The engine has no `Close`; a callback that cancels the scan's context ends the scan (`TestObserverCallsTheEngine`, L10) |
+| C5 Every execution reservation is occupied | yes | `TestC05AtCapacityRefusesPromptly`: with `MaxAbandoned` calls abandoned and still running, a new probe is refused at once with `ErrCapacity` and calls no application code; its fact is dropped and counted. One budget covers probes, decisions and facts, which are steps of one probe. The `MaxConcurrency` semaphore honours the context (`TestParallelBoundedSkipsAfterStop`) |
+| C6 Timeouts repeat under sustained load | yes | `TestC06RepeatedAbandonsStayBounded`: 40 scans that each end while a fingerprinter ignores cancellation leave at most `MaxAbandoned` calls running across scans; the rest are refused; every goroutine ends once the calls return |
+| C7 A result arrives after its deadline | yes | `TestC07LateResultIsNotReported`: a fingerprinter that returns after its probe was abandoned reports nothing (`OnResult` is not called, one `ProbeFinished` fact, the abandoned one). `TestAuthorizeLateAllowRefuses`, `TestDialLateAllowRefuses` |
+| C8 An observer blocks or fails during a state change | yes | The outcome is unchanged: `TestOnProbeCannotChangeAnOutcome`, `TestObserverThatDoesNotReturnNormally`, `TestLoggerThatDoesNotReturnNormally`; one that blocks is C1. No mandated events |
+| C9 A store commits and then fails | n/a | No store |
+| C10 A callback panics or calls `runtime.Goexit` | yes | `TestGoexitEndsOneProbeOnly`, `TestAuthorizeFailureNeverGrants`, `TestObserverThatDoesNotReturnNormally`, `TestOnProbeCannotChangeAnOutcome`; `TestC10PanickingErrorMethodInAParallelScan` (an error method that panics in a parallel scan ends neither the process nor the scan; the result is kept, the panic counted and logged with its stack). No lock of the engine or the registry is held across application code (C2, C3) |
+| C11 Shutdown while a callback is abandoned | as the context | The engine has no shutdown: an abandoned call is accounted (`Stats().Abandoned`) until it returns, and then no goroutine remains (`TestC01BlockingCallbackEndsAtTheContext`, `TestC06RepeatedAbandonsStayBounded`, with `chaos.Snapshot`) |
+| C12 No callback is configured | yes | `TestUnsetPathAllocationBudget` (the budgets are unchanged) |
 
 ## Environment variables
 

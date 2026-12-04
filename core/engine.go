@@ -5,6 +5,8 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"sync"
@@ -13,9 +15,15 @@ import (
 
 // Observer receives scan progress callbacks, e.g. for audit logs or
 // progress bars. Implementations must be safe for concurrent use when
-// EngineConfig.Parallel is set, and must not block: a callback runs on the
+// EngineConfig.Parallel is set, and should not block: a callback runs on the
 // goroutine of its probe, with no lock of the engine held, and delays that
-// probe only. It may cancel the scan's context.
+// probe only. It may call the engine (Scan, Detect, Plan, Stats) and cancel
+// the scan's context; the engine has no Close. When the scan's context
+// ends while a callback runs, the scan stops waiting for the probe: its
+// result is then an error wrapping ErrAbandoned and the context's error
+// (or the result OnResult was given, when the callback was OnResult), the
+// callback keeps running and counts against EngineConfig.MaxAbandoned, and
+// the probe calls nothing more, the fingerprinter included.
 //
 // A callback that does not return normally is recovered by the engine, in
 // sequential and in parallel scans, and becomes the error of that probe's
@@ -106,11 +114,30 @@ type EngineConfig struct {
 
 	// OnProbe, when set, receives the facts of every probe: skipped,
 	// refused, started, finished and withdrawn (ProbeFact), keyed by the
-	// scan and the attempt. It is called synchronously, on a goroutine of
-	// its own for each fact, and the engine waits for it: it must not
-	// block. A panic or runtime.Goexit in it is ignored; it cannot change
-	// what the engine does. Nil reports nothing and costs nothing.
+	// scan and the attempt. It is called on a goroutine of its own for each
+	// fact, and the engine waits for it until the scan's context ends: it
+	// should return at once. A call the engine stopped waiting for keeps
+	// running and counts against MaxAbandoned; later facts of the scan may
+	// then overlap it. Facts that follow the end of the scan's context (the
+	// cancelled probes, the finished fact of an abandoned probe) are not
+	// waited for and may arrive after Scan returns. A fact the engine cannot
+	// deliver at capacity is dropped and counted (EngineStats.DroppedFacts).
+	// A panic or runtime.Goexit in it is ignored; it cannot change what the
+	// engine does. Nil reports nothing and costs nothing.
 	OnProbe func(ProbeFact)
+
+	// MaxAbandoned bounds the application code the engine stopped waiting
+	// for and that has not returned: probes whose context ended while an
+	// Observer, Logger, Dialer, OnProbe or fingerprinter ran, decisions of
+	// Authorize, and OnProbe calls. Each such call keeps one unit of the
+	// engine's budget until its code returns or ends its goroutine, across
+	// scans: Go cannot stop it. While the budget is full, a new probe is
+	// refused at once without calling any application code (a
+	// *RefusedError by RefusedByCapacity, ErrCapacity) and facts are
+	// dropped. Calls that were running when the budget filled can still be
+	// abandoned, so the count can exceed the bound by as many. Zero or
+	// negative means DefaultMaxAbandoned. Engine.Stats reports the count.
+	MaxAbandoned int
 }
 
 // DefaultEngineConfig returns the configuration the otfp package and the
@@ -144,6 +171,7 @@ func SafeEngineConfig() EngineConfig {
 type Engine struct {
 	registry *Registry
 	config   EngineConfig
+	budget   *budget // the abandoned calls of every scan (MaxAbandoned)
 }
 
 // NewEngine returns an engine over registry. The engine keeps its own copy
@@ -156,7 +184,7 @@ func NewEngine(registry *Registry, config EngineConfig) *Engine {
 	}
 	config.Protocols = slices.Clone(config.Protocols)
 	config.Exclude = slices.Clone(config.Exclude)
-	return &Engine{registry: registry, config: config}
+	return &Engine{registry: registry, config: config, budget: newBudget(config.MaxAbandoned)}
 }
 
 // Config returns a copy of the engine's configuration: changing it,
@@ -198,6 +226,14 @@ func (r Report) Matches() []Result {
 // Scan validates target and runs the applicable fingerprinters against it.
 // It returns an error only when the target is invalid or no fingerprinter
 // applies; per-protocol failures are in the results.
+//
+// Scan inspects each probe's error (StopOnRefused), and the methods of an
+// error a fingerprinter returns are the application's. With
+// EngineConfig.Parallel, a panic in one is recovered: the probe's result is
+// kept, the scan goes on as if that probe did not stop it, and the panic is
+// counted (EngineStats.RecoveredPanics) and reported to the Logger with its
+// stack. In a sequential scan it reaches the caller of Scan, on whose
+// goroutine it happens, and the caller may recover it.
 func (e *Engine) Scan(ctx context.Context, target Target) (Report, error) {
 	if err := target.Validate(); err != nil {
 		return Report{}, err
@@ -211,7 +247,7 @@ func (e *Engine) Scan(ctx context.Context, target Target) (Report, error) {
 	}
 	scan := e.newScan()
 	for _, sk := range skipped {
-		e.skip(scan, target, sk.info, sk.reason)
+		e.skip(ctx, scan, target, sk.info, sk.reason)
 	}
 	rep := Report{Target: target, StartedAt: time.Now()}
 	if e.config.Parallel {
@@ -267,11 +303,11 @@ type skipped struct {
 }
 
 // skip reports a skipped probe.
-func (e *Engine) skip(scan string, target Target, info Info, reason SkipReason) {
+func (e *Engine) skip(ctx context.Context, scan string, target Target, info Info, reason SkipReason) {
 	if e.config.OnProbe == nil {
 		return
 	}
-	e.fact(ProbeFact{Stage: ProbeSkipped, Scan: scan, Target: target, Protocol: info.Protocol, Skip: reason})
+	e.fact(ctx, ProbeFact{Stage: ProbeSkipped, Scan: scan, Target: target, Protocol: info.Protocol, Skip: reason})
 }
 
 // plan returns the fingerprinters a scan of target considers, in order,
@@ -325,39 +361,178 @@ func (e *Engine) plan(target Target, facts bool) ([]Fingerprinter, []skipped) {
 // of the engine's own: a fingerprinter or a callback that calls
 // runtime.Goexit ends that goroutine and not the caller's, and the probe's
 // result records it. The caller's Observer and Logger are called through
-// callback: see Observer.
+// callback: see Observer. run waits for the probe until ctx ends; then it
+// abandons the probe, which counts in the engine's budget until it returns
+// and reports nothing more (see abandon).
 func (e *Engine) run(ctx context.Context, fp Fingerprinter, target Target, scan string) Result {
-	a := &attempt{e: e}
-	a.wg.Add(1)
-	go a.run(ctx, fp, target, scan)
-	a.wg.Wait()
-	return a.r
+	info := fp.Info()
+	a := &attempt{e: e, protocol: info.Protocol}
+	if scan != "" {
+		a.id = newDetectionID()
+	}
+	if err := ctx.Err(); err != nil {
+		return a.notStarted(ctx, target, scan, err)
+	}
+	if !e.budget.admit() {
+		e.budget.refused.Add(1)
+		return a.atCapacity(ctx, target, scan)
+	}
+	a.job.init(e.budget, ctx)
+	// The first step, set before the goroutine starts: an abandon is
+	// always attributed to a step.
+	a.op, a.name = "detect", "the fingerprinter, or a Dialer or Logger it called,"
+	go a.run(ctx, fp, info, target, scan)
+	if !a.job.wait(ctx) && !a.stopped {
+		return a.r
+	}
+	return a.abandon(ctx, target, scan)
 }
 
-// attempt is one probe on its goroutine.
+// notStarted is the result of a probe whose context ended before it
+// started: no application code is called for it. With Authorize it is
+// refused as a decision that came too late (ErrLateDecision), and it is
+// reported as a ProbeRefused fact; otherwise its error is the context's
+// and its fact ProbeSkipped (SkipCancelled).
+func (a *attempt) notStarted(ctx context.Context, target Target, scan string, cause error) Result {
+	var (
+		r Result
+		f = ProbeFact{Scan: scan, DetectionID: a.id, Target: target, Protocol: a.protocol}
+	)
+	if a.e.config.Authorize != nil {
+		err := &RefusedError{Protocol: a.protocol, Addr: target.Addr(), By: RefusedByAuthorize,
+			Err: fmt.Errorf("%w: %w", ErrLateDecision, cause)}
+		r = ErrorResult(a.protocol, err)
+		f.Stage, f.Err = ProbeRefused, err
+	} else {
+		r = ErrorResult(a.protocol, &DetectError{Protocol: a.protocol, Op: "detect", Err: cause})
+		f.Stage, f.DetectionID, f.Skip = ProbeSkipped, "", SkipCancelled
+	}
+	if a.id != "" {
+		r.DetectionID = a.id
+	}
+	if a.e.config.OnProbe != nil {
+		a.e.fact(ctx, f)
+	}
+	return r
+}
+
+// attempt is one probe on its goroutine. The fields under "shared" are
+// guarded by job.mu: the goroutine of the scan reads them when it abandons
+// the probe. The others belong to the probe's goroutine until it ends.
 type attempt struct {
-	e     *Engine
-	wg    sync.WaitGroup
+	e        *Engine
+	job      job
+	protocol Protocol
+	id       string // the DetectionID when the scan has facts or decisions
+
+	// shared
+	op, name  string // the step running: what a Goexit or an abandon is attributed to
+	settled   Result // the result being reported, once isSettled
+	isSettled bool
+	refused   bool // a decision refused the probe
+	reported  bool // the ProbeFinished fact was handed to OnProbe
+
 	r     Result
 	fact  ProbeFact // the facts' key and stage so far
 	meter *meter    // with OnProbe
 	start time.Time
-	op    string // the step running: what a Goexit is attributed to
-	name  string
 	done  bool
+	// stopped: the probe's goroutine stopped at a step it stopped waiting
+	// for when the context ended; its result is then the abandon result
+	// even when the goroutine ends before the scan stops waiting for it.
+	stopped bool
 }
 
-func (a *attempt) run(ctx context.Context, fp Fingerprinter, target Target, scan string) {
-	defer a.wg.Done()
+// step records the step the probe's goroutine is in.
+func (a *attempt) step(op, name string) {
+	a.job.mu.Lock()
+	a.op, a.name = op, name
+	a.job.mu.Unlock()
+}
+
+// gone reports whether the scan abandoned the probe: it then reports
+// nothing more and starts no further step.
+func (a *attempt) gone() bool {
+	a.job.mu.Lock()
+	defer a.job.mu.Unlock()
+	return a.job.abandoned()
+}
+
+// abandon is the result of a probe whose context ended while it ran. When
+// its result was already being reported, that result stands; otherwise the
+// result is an error wrapping ErrAbandoned and the context's error. The
+// ProbeFinished fact is reported here, not by the probe's goroutine.
+func (a *attempt) abandon(ctx context.Context, target Target, scan string) Result {
+	a.job.mu.Lock()
+	op, name, settled, isSettled, refused := a.op, a.name, a.settled, a.isSettled, a.refused || a.reported
+	a.job.mu.Unlock()
+	var r Result
+	stage := ProbeFinished
+	switch {
+	case isSettled:
+		r = settled
+	case op == "authorize":
+		// The decision was pending: refused, as decide refuses it.
+		err := &RefusedError{Protocol: a.protocol, Addr: target.Addr(), By: RefusedByAuthorize,
+			Err: fmt.Errorf("%w: %w", ErrLateDecision, ctx.Err())}
+		r, refused, stage = ErrorResult(a.protocol, err), false, ProbeRefused
+	default:
+		r = ErrorResult(a.protocol, &DetectError{Protocol: a.protocol, Op: op,
+			Err: abandonedError{name: name, err: ctx.Err()}})
+	}
+	if !isSettled && a.id != "" {
+		r.DetectionID = a.id
+	}
+	if a.e.config.OnProbe != nil && !refused {
+		a.e.fact(ctx, ProbeFact{Stage: stage, Scan: scan, DetectionID: r.DetectionID, Target: target,
+			Protocol: a.protocol, Err: r.Error, Matched: r.Matched, Confidence: r.Confidence, Duration: r.Duration})
+	}
+	return r
+}
+
+// atCapacity is the result of a probe the engine refuses because its
+// budget of abandoned calls is full: no application code is called for
+// it, OnResult and the Logger included; OnProbe gets its ProbeRefused fact
+// only if the budget has room again.
+func (a *attempt) atCapacity(ctx context.Context, target Target, scan string) Result {
+	err := &RefusedError{Protocol: a.protocol, Addr: target.Addr(), By: RefusedByCapacity, Err: ErrCapacity}
+	r := ErrorResult(a.protocol, err)
+	if a.id != "" {
+		r.DetectionID = a.id
+	}
+	if a.e.config.OnProbe != nil {
+		a.e.fact(ctx, ProbeFact{Stage: ProbeRefused, Scan: scan, DetectionID: r.DetectionID, Target: target, Protocol: a.protocol, Err: err})
+	}
+	return r
+}
+
+// abandonedError is the cause of an abandoned probe's DetectError.
+type abandonedError struct {
+	name string // the step that was running
+	err  error  // the context's error
+}
+
+func (x abandonedError) Error() string {
+	return x.name + " had not returned: " + ErrAbandoned.Error() + ": " + x.err.Error()
+}
+
+// Unwrap returns ErrAbandoned and the context's error.
+func (x abandonedError) Unwrap() []error { return []error{ErrAbandoned, x.err} }
+
+func (a *attempt) run(ctx context.Context, fp Fingerprinter, info Info, target Target, scan string) {
+	defer a.job.exit()
 	defer func() {
-		if a.done {
+		if a.done || a.gone() {
 			return
 		}
 		// runtime.Goexit in the fingerprinter or in a callback: the
 		// probe's result says so, and its connections were closed by the
 		// deferred calls that ran on the way out.
 		r := a.r
-		x := ErrorResult(r.Protocol, &DetectError{Protocol: r.Protocol, Op: a.op, Err: callbackError{name: a.name, v: ErrCallbackExited}})
+		a.job.mu.Lock()
+		op, name := a.op, a.name
+		a.job.mu.Unlock()
+		x := ErrorResult(r.Protocol, &DetectError{Protocol: r.Protocol, Op: op, Err: callbackError{name: name, v: ErrCallbackExited}})
 		if r.DetectionID != "" {
 			x.DetectionID = r.DetectionID
 		}
@@ -369,22 +544,21 @@ func (a *attempt) run(ctx context.Context, fp Fingerprinter, target Target, scan
 			x.Duration = time.Since(a.start)
 		}
 		a.r = x
-		a.finished()
+		a.finished(ctx)
 	}()
-	a.probe(ctx, fp, target, scan)
+	a.probe(ctx, fp, info, target, scan)
 	a.done = true
 }
 
 // probe runs the steps of one probe, keeping a.r current so that a Goexit
-// in any of them finds what is known.
-func (a *attempt) probe(ctx context.Context, fp Fingerprinter, target Target, scan string) {
+// in any of them finds what is known. Once the scan has abandoned the
+// probe, it starts no further step: in particular the fingerprinter is not
+// called after OnStart or a decision that returned late.
+func (a *attempt) probe(ctx context.Context, fp Fingerprinter, info Info, target Target, scan string) {
 	e := a.e
-	info := fp.Info()
-	a.op, a.name = "detect", "the fingerprinter, or a Dialer or Logger it called,"
 	a.r = Result{Protocol: info.Protocol}
-	var id string
-	if scan != "" {
-		id = newDetectionID()
+	id := a.id
+	if id != "" {
 		a.r.DetectionID = id
 		a.fact = ProbeFact{Scan: scan, DetectionID: id, Target: target, Protocol: info.Protocol}
 	}
@@ -394,26 +568,35 @@ func (a *attempt) probe(ctx context.Context, fp Fingerprinter, target Target, sc
 		opts.meter = a.meter
 	}
 	if info.Intrusiveness > e.config.MaxIntrusiveness {
-		a.refused(target, &RefusedError{Protocol: info.Protocol, Addr: target.Addr(), By: RefusedByIntrusiveness, Err: errIntrusiveness})
+		a.refuse(ctx, target, &RefusedError{Protocol: info.Protocol, Addr: target.Addr(), By: RefusedByIntrusiveness, Err: errIntrusiveness})
 		return
 	}
 	if e.config.Authorize != nil {
+		a.step("authorize", "Authorize")
 		if err := e.decide(ctx, e.probe(info, target, scan, id)); err != nil {
-			a.refused(target, err)
+			a.refuse(ctx, target, err)
 			return
 		}
 	}
 	var r Result
-	a.op, a.name = "observer", "Observer.OnStart"
+	a.step("observer", "Observer.OnStart")
 	err := e.observe(info.Protocol, "OnStart", func(o Observer) { o.OnStart(info.Protocol, target) })
 	a.start = time.Now()
+	if a.gone() {
+		return
+	}
 	if err == nil {
 		if e.config.OnProbe != nil {
 			f := a.fact
 			f.Stage = ProbeStarted
-			e.fact(f)
+			a.step("onprobe", "OnProbe")
+			if e.fact(ctx, f) || a.gone() {
+				// The context ended while OnProbe ran: as abandoned.
+				a.stopped = true
+				return
+			}
 		}
-		a.op, a.name = "detect", "the fingerprinter, or a Dialer or Logger it called,"
+		a.step("detect", "the fingerprinter, or a Dialer or Logger it called,")
 		r, err = e.safeDetect(ctx, fp, target, opts)
 	}
 	if err != nil {
@@ -434,31 +617,51 @@ func (a *attempt) probe(ctx context.Context, fp Fingerprinter, target Target, sc
 	}
 	r.Duration = time.Since(a.start)
 	a.r = r
-	a.settle(target, info.Protocol)
-	a.finished()
+	if !a.settle(target, info.Protocol) {
+		return
+	}
+	a.finished(ctx)
 }
 
-// refused settles a probe a decision refused: nothing was sent.
-func (a *attempt) refused(target Target, err error) {
+// refuse settles a probe a decision refused: nothing was sent.
+func (a *attempt) refuse(ctx context.Context, target Target, err error) {
 	r := ErrorResult(a.r.Protocol, err)
 	if a.r.DetectionID != "" {
 		r.DetectionID = a.r.DetectionID
 	}
 	a.r = r
 	a.fact.Stage = ProbeRefused
+	a.job.mu.Lock()
+	a.refused = true
+	a.settled, a.isSettled = r, true
+	gone := a.job.abandoned()
+	a.job.mu.Unlock()
+	if gone {
+		return
+	}
 	if a.e.config.OnProbe != nil {
 		f := a.fact
 		f.Err = err
-		a.e.fact(f)
+		a.step("onprobe", "OnProbe")
+		a.e.fact(ctx, f)
 	}
 	a.settle(target, r.Protocol)
 }
 
-// settle logs the result and hands it to OnResult.
-func (a *attempt) settle(target Target, p Protocol) {
+// settle logs the result and hands it to OnResult. It reports false, and
+// does neither, when the scan has abandoned the probe; from its start on,
+// a scan that abandons the probe reports the result settle was given.
+func (a *attempt) settle(target Target, p Protocol) bool {
 	e := a.e
+	a.job.mu.Lock()
+	if a.job.abandoned() {
+		a.job.mu.Unlock()
+		return false
+	}
+	a.settled, a.isSettled = a.r, true
+	a.job.mu.Unlock()
 	if e.config.Logger != nil {
-		a.op, a.name = "logger", "Logger.Debugf"
+		a.step("logger", "Logger.Debugf")
 		r := a.r
 		if err := callback(p, "logger", "Logger.Debugf", func() {
 			e.config.Logger.Debugf("otfp: %s %s: %s", target, p.Slug(), r)
@@ -466,16 +669,25 @@ func (a *attempt) settle(target Target, p Protocol) {
 			a.r = failed(a.r, err)
 		}
 	}
-	a.op, a.name = "observer", "Observer.OnResult"
+	a.step("observer", "Observer.OnResult")
 	r := a.r
 	if err := e.observe(p, "OnResult", func(o Observer) { o.OnResult(r) }); err != nil {
 		a.r = failed(a.r, err)
 	}
+	return true
 }
 
-// finished reports the settled result of a probe no decision refused.
-func (a *attempt) finished() {
+// finished reports the settled result of a probe no decision refused,
+// unless the scan has abandoned the probe: abandon reports it then.
+func (a *attempt) finished(ctx context.Context) {
 	if a.e.config.OnProbe == nil || a.fact.Stage == ProbeRefused {
+		return
+	}
+	a.job.mu.Lock()
+	gone := a.job.abandoned()
+	a.reported = !gone
+	a.job.mu.Unlock()
+	if gone {
 		return
 	}
 	f := a.fact
@@ -484,7 +696,8 @@ func (a *attempt) finished() {
 	if a.meter != nil {
 		f.Counts = a.meter.counts()
 	}
-	a.e.fact(f)
+	a.step("onprobe", "OnProbe")
+	a.e.fact(ctx, f)
 }
 
 // observe calls the Observer, when there is one, through callback.
@@ -570,6 +783,41 @@ func (e *Engine) stopAfter(r Result, target Target) (stop bool, refine Protocol,
 	return false, ProtocolUnknown, 0
 }
 
+// stopAfterGuarded is stopAfter on a goroutine of a parallel scan, which
+// is the engine's. stopAfter inspects the result's error, whose methods may
+// be the application's: a panic in one counts as no stop, leaves the result
+// as it is, and is counted (EngineStats.RecoveredPanics) and reported to
+// the Logger with its stack, instead of ending the process. A sequential
+// scan calls stopAfter on the caller's goroutine, where such a panic
+// reaches the caller of Scan.
+func (e *Engine) stopAfterGuarded(ctx context.Context, r Result, target Target) (stop bool, refine Protocol, why SkipReason) {
+	defer func() {
+		if v := recover(); v != nil {
+			stop, refine, why = false, ProtocolUnknown, 0
+			e.reportPanic(ctx, r.Protocol, v, debug.Stack())
+		}
+	}()
+	return e.stopAfter(r, target)
+}
+
+// reportPanic counts a panic the engine recovered from a method of a
+// probe's error and gives it, with stack, to the Logger's Errorf on a
+// goroutine of its own, waited for until ctx ends like other application
+// code; at capacity it is only counted.
+func (e *Engine) reportPanic(ctx context.Context, p Protocol, v any, stack []byte) {
+	e.budget.recovered()
+	l := e.config.Logger
+	if l == nil || !e.budget.admit() {
+		return
+	}
+	j := newJob(e.budget, ctx)
+	j.start(func() {
+		defer func() { _ = recover() }()
+		l.Errorf("otfp: %s: a method of the probe's error panicked, the probe's result is kept: %s\n%s", p.Slug(), toString(v), stack)
+	})
+	j.wait(ctx)
+}
+
 func (e *Engine) wait(ctx context.Context, i int) bool {
 	if e.config.MinInterval <= 0 || i == 0 {
 		return ctx.Err() == nil
@@ -591,11 +839,11 @@ func (e *Engine) runSequential(ctx context.Context, target Target, plan []Finger
 	for i, fp := range plan {
 		info := fp.Info()
 		if stopped && (refine == ProtocolUnknown || info.Refines != refine) {
-			e.skip(scan, target, info, why)
+			e.skip(ctx, scan, target, info, why)
 			continue
 		}
 		if !e.wait(ctx, n) {
-			e.cancelled(scan, target, plan[i:])
+			e.cancelled(ctx, scan, target, plan[i:])
 			break
 		}
 		n++
@@ -609,14 +857,18 @@ func (e *Engine) runSequential(ctx context.Context, target Target, plan []Finger
 }
 
 // cancelled reports the probes a scan did not start because its context
-// ended.
-func (e *Engine) cancelled(scan string, target Target, rest []Fingerprinter) {
+// ended. The context has ended, so the scan does not wait for OnProbe: the
+// facts are delivered in order on one goroutine, possibly after Scan
+// returned.
+func (e *Engine) cancelled(ctx context.Context, scan string, target Target, rest []Fingerprinter) {
 	if e.config.OnProbe == nil {
 		return
 	}
+	fs := make([]ProbeFact, 0, len(rest))
 	for _, fp := range rest {
-		e.skip(scan, target, fp.Info(), SkipCancelled)
+		fs = append(fs, ProbeFact{Stage: ProbeSkipped, Scan: scan, Target: target, Protocol: fp.Info().Protocol, Skip: SkipCancelled})
 	}
+	e.facts(ctx, fs)
 }
 
 func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerprinter, scan string) []Result {
@@ -645,7 +897,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 	}
 	for i, fp := range plan {
 		if !e.wait(ctx, i) {
-			e.cancelled(scan, target, plan[i:])
+			e.cancelled(ctx, scan, target, plan[i:])
 			break
 		}
 		if sem != nil {
@@ -654,7 +906,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 			case <-ctx.Done():
 			}
 			if ctx.Err() != nil {
-				e.cancelled(scan, target, plan[i:])
+				e.cancelled(ctx, scan, target, plan[i:])
 				break
 			}
 		}
@@ -662,7 +914,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 		if skip(i) {
 			reason := why
 			mu.Unlock()
-			e.skip(scan, target, infos[i], reason)
+			e.skip(ctx, scan, target, infos[i], reason)
 			if sem != nil {
 				<-sem
 			}
@@ -680,6 +932,9 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 				defer func() { <-sem }()
 			}
 			r := e.run(fctx, fp, target, scan)
+			// Decided before the lock: it inspects the result's error,
+			// whose methods may be the application's.
+			stop, ref, reason := e.stopAfterGuarded(ctx, r, target)
 
 			mu.Lock()
 			delete(running, i)
@@ -688,7 +943,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 				// the fingerprinter made of the cancellation.
 				mu.Unlock()
 				if e.config.OnProbe != nil {
-					e.fact(ProbeFact{Stage: ProbeWithdrawn, Scan: scan, DetectionID: r.DetectionID,
+					e.fact(ctx, ProbeFact{Stage: ProbeWithdrawn, Scan: scan, DetectionID: r.DetectionID,
 						Target: target, Protocol: infos[i].Protocol})
 				}
 				return
@@ -698,7 +953,7 @@ func (e *Engine) runParallel(ctx context.Context, target Target, plan []Fingerpr
 			if stopped {
 				return
 			}
-			if stop, ref, reason := e.stopAfter(r, target); stop {
+			if stop {
 				stopped, refine, why = true, ref, reason
 				// Cancel what is still running, except refinements of
 				// the protocol that just matched.

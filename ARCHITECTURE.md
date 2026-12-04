@@ -52,9 +52,20 @@ it, sorts the results and picks the best.
 - **Decision and facts** — `Authorize` is asked for each probe after the
   plan and before the fingerprinter is called, on a goroutine of its own;
   `OnProbe` receives a typed fact at each stage of a probe, on a goroutine of
-  its own that the probe waits for. With `OnProbe` set, `Options` carries a
+  its own that the probe waits for until its context ends. With `OnProbe` set, `Options` carries a
   meter: `Options.Dial` wraps each connection to count its octets, and
   `wire.Session` notes the anomalies it tolerates (`Options.Note`).
+
+- **Waiting for application code** — the engine waits for a probe, a
+  decision or a fact only until the probe's context ends (`job` in
+  `core/abandon.go`). After that it abandons the call: the scan goes on or
+  returns, the probe's result is an `ErrAbandoned` error (a refusal for a
+  pending decision), and the abandoned goroutine reports nothing more. One
+  budget per `Engine`, which outlives every scan, counts the abandoned calls
+  until they return; at `MaxAbandoned` the engine refuses new probes before
+  any application code runs, and drops facts. The registry keeps each
+  fingerprinter's `Info` from `Register`, so no `Info` runs under its lock,
+  and a parallel scan inspects a result's error before it takes its lock.
 
 `best()` chooses the matched result with the highest confidence; among equal
 confidences a refining protocol beats the one it refines.

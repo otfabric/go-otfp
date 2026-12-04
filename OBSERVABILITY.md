@@ -47,6 +47,26 @@ an audit trail that records every probe before it is sent never misses one.
 A probe a decision refuses gets no `OnStart`; its result goes to
 `OnResult`.
 
+## Waiting for hooks, and what is abandoned
+
+Since v0.12.0 the engine waits for a hook (`Observer`, `Logger`, `OnProbe`,
+`Authorize`, a `Dialer`, a fingerprinter) only until the probe's context
+ends. A hook still running then is abandoned: `Scan` and `Detect` return,
+the probe's result wraps `core.ErrAbandoned` and the context's error, and
+nothing the hook returns later is reported. The hook keeps running; the
+engine counts it until it returns. `Engine.Stats()` reports:
+
+| Field | Meaning |
+|---|---|
+| `Abandoned` | calls the engine stopped waiting for that have not returned |
+| `RefusedAtCapacity` | probes refused because `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"` |
+| `DroppedFacts` | `ProbeFact`s not given to `OnProbe` because the engine was at capacity |
+| `RecoveredPanics` | methods of a probe's error that panicked while a parallel scan inspected them; each is also given to `Logger.Errorf` with its stack |
+
+Facts that follow the end of a scan's context (the abandoned probe's
+`ProbeFinished`, the `SkipCancelled` skips) are delivered without being
+waited for, so they can reach `OnProbe` after `Scan` returned.
+
 ## Probe facts
 
 `EngineConfig.OnProbe func(core.ProbeFact)` receives the facts of every

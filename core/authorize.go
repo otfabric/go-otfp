@@ -62,11 +62,15 @@ type Probe struct {
 // decision on. One that returns nil after ctx ended refuses too, and while
 // it has not returned nothing is sent: when ctx ends first the engine
 // refuses the probe without waiting for the decision, whose answer is then
-// ignored. A refusal is the error of the probe's result and, with
-// EngineConfig.OnProbe, a ProbeRefused fact.
+// ignored. Such an abandoned decision keeps running and counts against
+// EngineConfig.MaxAbandoned until it returns; at that bound new probes are
+// refused before Authorize is called (RefusedByCapacity). A refusal is the
+// error of the probe's result and, with EngineConfig.OnProbe, a
+// ProbeRefused fact.
 //
-// The engine calls it on a goroutine of its own, concurrently with
-// EngineConfig.Parallel; it must be safe for concurrent use.
+// The engine calls it on a goroutine of its own, with no lock of the engine
+// held, concurrently with EngineConfig.Parallel and with other scans; it
+// must be safe for concurrent use. It may call the engine.
 type Authorizer func(ctx context.Context, p Probe) error
 
 // ErrRefused is matched (errors.Is) by every *RefusedError. A Dialer that
@@ -124,7 +128,8 @@ func (e *RefusedError) Is(target error) bool { return target == ErrRefused }
 
 // decide asks the Authorizer about p on a goroutine of its own, so that
 // neither a panic nor runtime.Goexit in it reaches the probe, and refuses
-// without waiting when ctx ends first.
+// without waiting when ctx ends first. A decision it stops waiting for
+// counts in the engine's budget of abandoned calls until it returns.
 func (e *Engine) decide(ctx context.Context, p Probe) error {
 	refuse := func(err error) error {
 		return &RefusedError{Protocol: p.Protocol, Addr: p.Target.Addr(), By: RefusedByAuthorize, Err: err}
@@ -132,40 +137,32 @@ func (e *Engine) decide(ctx context.Context, p Probe) error {
 	if err := ctx.Err(); err != nil {
 		return refuse(fmt.Errorf("%w: %w", ErrLateDecision, err))
 	}
-	type decision struct {
-		err      error
+	var (
+		derr     error
 		returned bool
-	}
-	ch := make(chan decision, 1)
+	)
 	authorize := e.config.Authorize
-	go func() {
-		var d decision
+	j := newJob(e.budget, ctx)
+	j.start(func() {
 		defer func() {
 			if v := recover(); v != nil {
-				d = decision{err: callbackError{name: "Authorize", v: v}}
-			} else if !d.returned {
-				d.err = callbackError{name: "Authorize", v: ErrCallbackExited}
+				derr = callbackError{name: "Authorize", v: v}
+			} else if !returned {
+				derr = callbackError{name: "Authorize", v: ErrCallbackExited}
 			}
-			ch <- d
 		}()
-		d.err = authorize(ctx, p)
-		d.returned = true
-	}()
-	var (
-		d   decision
-		got bool
-	)
-	select {
-	case d = <-ch:
-		got = true
-	case <-ctx.Done():
+		derr = authorize(ctx, p)
+		returned = true
+	})
+	if j.wait(ctx) {
 		// Not waited for: its answer, when it comes, is ignored.
+		return refuse(fmt.Errorf("%w: %w", ErrLateDecision, ctx.Err()))
 	}
-	if got && d.err != nil {
-		return refuse(d.err)
+	if derr != nil {
+		return refuse(derr)
 	}
 	if err := ctx.Err(); err != nil {
-		// Allowed after the context ended, or not decided when it did.
+		// Allowed after the context ended.
 		return refuse(fmt.Errorf("%w: %w", ErrLateDecision, err))
 	}
 	return nil

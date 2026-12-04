@@ -5,16 +5,26 @@ package core
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"sync"
 )
 
 // Registry holds fingerprinters, at most one per protocol and network. It is
 // safe for concurrent use. The zero value is an empty registry, ready to
 // use; a nil *Registry holds nothing and refuses Register.
+//
+// Register calls a fingerprinter's Info with no lock held and keeps what it
+// returns for Get, All and the duplicate check: no Info runs under the
+// registry's lock, so Info may call the registry.
 type Registry struct {
-	mu  sync.RWMutex
-	fps []Fingerprinter
+	mu      sync.RWMutex
+	entries []entry
+}
+
+// entry is a registered fingerprinter and the Info it reported when it was
+// registered.
+type entry struct {
+	fp   Fingerprinter
+	info Info
 }
 
 // NewRegistry returns an empty registry.
@@ -36,13 +46,18 @@ func (r *Registry) Register(fp Fingerprinter) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, have := range r.fps {
-		hi := have.Info()
-		if hi.Protocol == info.Protocol && hi.Network == info.Network {
+	for _, have := range r.entries {
+		if have.info.Protocol == info.Protocol && have.info.Network == info.Network {
 			return fmt.Errorf("register: %s over %s already registered", info.Protocol, info.Network)
 		}
 	}
-	r.fps = append(r.fps, fp)
+	// Kept in the order All returns: by Priority then protocol, and in
+	// registration order among equals.
+	i := len(r.entries)
+	for i > 0 && before(info, r.entries[i-1].info) {
+		i--
+	}
+	r.entries = slices.Insert(r.entries, i, entry{fp: fp, info: info})
 	return nil
 }
 
@@ -63,9 +78,9 @@ func (r *Registry) Get(p Protocol, n Network) Fingerprinter {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, fp := range r.fps {
-		if i := fp.Info(); i.Protocol == p && i.Network == n {
-			return fp
+	for _, e := range r.entries {
+		if e.info.Protocol == p && e.info.Network == n {
+			return e.fp
 		}
 	}
 	return nil
@@ -78,15 +93,11 @@ func (r *Registry) All() []Fingerprinter {
 		return nil
 	}
 	r.mu.RLock()
-	out := append([]Fingerprinter(nil), r.fps...)
-	r.mu.RUnlock()
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].Info(), out[j].Info()
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
-		}
-		return a.Protocol < b.Protocol
-	})
+	defer r.mu.RUnlock()
+	out := make([]Fingerprinter, len(r.entries))
+	for i, e := range r.entries {
+		out[i] = e.fp
+	}
 	return out
 }
 
@@ -122,6 +133,15 @@ func (r *Registry) Plan(target Target) []Fingerprinter {
 		}
 	}
 	return append(likely, rest...)
+}
+
+// before reports whether a fingerprinter with info a runs before one with b:
+// by Priority, then protocol.
+func before(a, b Info) bool {
+	if a.Priority != b.Priority {
+		return a.Priority < b.Priority
+	}
+	return a.Protocol < b.Protocol
 }
 
 func hasPort(ports []int, p int) bool {

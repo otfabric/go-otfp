@@ -194,6 +194,7 @@ func TestProbeFactsOfACancelledScan(t *testing.T) {
 					}
 				}})
 			_, _ = e.Scan(ctx, loopback)
+			waitAbandoned(t, e) // facts after the context ended are not waited for by Scan
 			if s := fs.of(ProbeSkipped); len(s) != 1 || s[0].Skip != SkipCancelled || s[0].Protocol != ProtocolS7 {
 				t.Errorf("parallel=%v sem=%d: %+v", parallel, sem, fs.got)
 			}
@@ -212,6 +213,7 @@ func TestProbeFactsOfACancelledScan(t *testing.T) {
 			}
 		}})
 	_, _ = e.Scan(ctx, loopback)
+	waitAbandoned(t, e)
 	if s := fs.of(ProbeSkipped); len(s) != 1 || s[0].Skip != SkipCancelled {
 		t.Errorf("semaphore: %+v", fs.got)
 	}
@@ -311,5 +313,18 @@ func TestUnsetPathAllocationBudget(t *testing.T) {
 	}
 	if n := testing.AllocsPerRun(200, func() { _, _ = e.Scan(ctx, tg) }); n > 12+raceAllocs {
 		t.Errorf("Scan: %v allocations, budget %d", n, 12+raceAllocs)
+	}
+}
+
+// waitAbandoned waits until no abandoned call of e is running: facts that
+// follow the end of a scan's context are not waited for by Scan.
+func waitAbandoned(t *testing.T, e *Engine) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for e.Stats().Abandoned != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d abandoned calls still running", e.Stats().Abandoned)
+		}
+		time.Sleep(time.Millisecond) // polling a condition with a deadline
 	}
 }

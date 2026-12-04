@@ -71,6 +71,13 @@ protocol and, where relevant, the address and operation.
   has a cause that matches `ErrCallbackExited` with `errors.Is`; for
   `"detect"` the cause names the fingerprinter, or a `Dialer` or `Logger` it
   called.
+
+  Since v0.12.0, when the probe's context ends while application code of the
+  probe runs, the engine stops waiting for it: the operation names the step
+  (`"observer"`, `"logger"`, `"onprobe"`, `"detect"`) and the cause matches
+  both `ErrAbandoned` and the context's error (`context.Canceled` or
+  `context.DeadlineExceeded`) with `errors.Is`. What the abandoned code
+  returns later is not reported.
 - **`RefusedError`** — a decision refused a probe, or one connection of it,
   before anything was sent on it (since v0.11.0). It matches `ErrRefused`
   with `errors.Is`, and `Unwrap` returns the decision's error. `By` names
@@ -83,7 +90,10 @@ protocol and, where relevant, the address and operation.
     `context.DeadlineExceeded`);
   - `"dialer"`: the `Dialer` returned an error that wraps `ErrRefused`;
   - `"intrusiveness"`: `Engine.Detect` of a fingerprinter graded above
-    `MaxIntrusiveness`.
+    `MaxIntrusiveness`;
+  - `"capacity"`: `EngineConfig.MaxAbandoned` abandoned calls of the engine
+    are still running; the cause is `ErrCapacity`, and no application code
+    was called for the probe (since v0.12.0).
 
   A refusal is not a connection failure: `StopOnRefused` does not stop on
   it, and the CLI does not use the decision points.

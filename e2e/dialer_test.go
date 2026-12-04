@@ -188,7 +188,10 @@ func (d *countingDialer) dial(ctx context.Context, network, addr string) (net.Co
 
 // Every connection the Dialer hands out is closed again by the library,
 // matched or not, on TCP and UDP, sequential and parallel, and on a
-// cancelled scan; nothing leaks goroutines or file descriptors.
+// cancelled scan; nothing leaks goroutines or file descriptors. A cancelled
+// scan returns at its context and abandons the probes still running
+// (since v0.12.0): their connections are closed when they return, which
+// the engine's Stats show.
 func TestEngineClosesEveryDialedConnection(t *testing.T) {
 	var targets []core.Target
 	for _, h := range speakers() {
@@ -200,10 +203,12 @@ func TestEngineClosesEveryDialedConnection(t *testing.T) {
 	leaks := chaos.Snapshot()
 
 	var d countingDialer
+	var engines []*core.Engine
 	for _, parallel := range []bool{false, true} {
 		cfg := core.DefaultEngineConfig()
 		cfg.Mode, cfg.EarlyStop, cfg.Parallel, cfg.Dialer = core.ModeIdentify, false, parallel, d.dial
 		engine := otfp.NewEngine(cfg)
+		engines = append(engines, engine)
 		for _, target := range targets {
 			target.Timeout = 300 * time.Millisecond
 			if _, err := engine.Scan(context.Background(), target); err != nil {
@@ -216,6 +221,15 @@ func TestEngineClosesEveryDialedConnection(t *testing.T) {
 	}
 	if d.opened.Load() == 0 {
 		t.Fatal("the dialer opened no connection")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, e := range engines {
+		for e.Stats().Abandoned != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d abandoned probes still running after 5s", e.Stats().Abandoned)
+			}
+			time.Sleep(time.Millisecond) // polling a condition with a deadline
+		}
 	}
 	if o, c := d.opened.Load(), d.closed.Load(); o != c {
 		t.Errorf("dialer opened %d connections, the library closed %d", o, c)

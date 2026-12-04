@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"net"
 	"sync/atomic"
 	"time"
@@ -221,15 +222,32 @@ func (c meteredConn) Write(b []byte) (int, error) {
 }
 
 // fact delivers f to OnProbe, which is set, on a goroutine of its own and
-// waits for it, so that neither a panic nor runtime.Goexit in it reaches
-// the probe.
-func (e *Engine) fact(f ProbeFact) {
+// waits for it until ctx ends, so that neither a panic nor runtime.Goexit in
+// it reaches the probe and a blocking OnProbe does not hold the scan past
+// its context. A call it stops waiting for counts in the engine's budget of
+// abandoned calls until it returns; at capacity the fact is dropped and
+// counted (EngineStats.DroppedFacts). It reports whether it stopped
+// waiting because ctx ended.
+func (e *Engine) fact(ctx context.Context, f ProbeFact) bool {
+	return e.facts(ctx, []ProbeFact{f})
+}
+
+// facts delivers fs in order on one goroutine, as fact does. It reports
+// whether it stopped waiting for OnProbe because ctx ended.
+func (e *Engine) facts(ctx context.Context, fs []ProbeFact) bool {
+	if !e.budget.admit() {
+		e.budget.dropped.Add(uint64(len(fs)))
+		return false
+	}
 	on := e.config.OnProbe
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() { _ = recover() }()
-		on(f)
-	}()
-	<-done
+	j := newJob(e.budget, ctx)
+	j.start(func() {
+		for _, f := range fs {
+			func() {
+				defer func() { _ = recover() }()
+				on(f)
+			}()
+		}
+	})
+	return j.wait(ctx)
 }

@@ -23,18 +23,42 @@ const (
 Refusers: RefusedError.By.
 
 ```go
+const DefaultMaxAbandoned = 64
+```
+
+DefaultMaxAbandoned is the number of abandoned calls an engine lets run before it refuses new probes, when EngineConfig.MaxAbandoned is not set.
+
+```go
 const DefaultTimeout = 3 * time.Second
 ```
 
 DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 
+```go
+const RefusedByCapacity = "capacity"
+```
+
+RefusedByCapacity is a refusal of a probe because too many abandoned calls of the engine are still running (EngineConfig.MaxAbandoned).
+
 ## Variables
+
+```go
+var ErrAbandoned = errors.New("the probe's context ended while application code of the probe ran, and the engine stopped waiting for it")
+```
+
+ErrAbandoned is the cause of the error of a probe whose context ended while application code of the probe was running: an Observer, a Logger, a Dialer, OnProbe or the fingerprinter. The engine stopped waiting for it; the code may still be running, and a fingerprinter that ignores its context may still send. The error also wraps the context's error.
 
 ```go
 var ErrCallbackExited = errors.New("it called runtime.Goexit")
 ```
 
 ErrCallbackExited is the cause of an error for application code that ended its goroutine with runtime.Goexit instead of returning.
+
+```go
+var ErrCapacity = errors.New("too many abandoned calls of application code are still running")
+```
+
+ErrCapacity is the cause of a refusal by RefusedByCapacity: the engine's abandoned calls that have not returned reached EngineConfig.MaxAbandoned.
 
 ```go
 var ErrLateDecision = errors.New("the probe's context ended before the decision allowed it")
@@ -111,9 +135,9 @@ Authorizer decides whether the engine may run one probe. It returns nil to allow
 
 The decision is supplemental: it is asked after the engine's own selection (Protocols, Exclude, MaxIntrusiveness, LikelyOnly, the early stop) and can only refuse what that selection runs. It grants one attempt of one fingerprinter: every connection that fingerprinter opens for it, through the Dialer, which still decides each destination, and within the Mode and MaxIntrusiveness of the Probe. The grant ends when the fingerprinter returns. It is asked again for every probe of every scan.
 
-ctx is the context of the probe: the scan's, which in a parallel scan an early stop also ends. The engine sets no deadline of its own. An Authorizer that does not return normally refuses: a panic, and a call of runtime.Goexit, which ends only the goroutine the engine runs the decision on. One that returns nil after ctx ended refuses too, and while it has not returned nothing is sent: when ctx ends first the engine refuses the probe without waiting for the decision, whose answer is then ignored. A refusal is the error of the probe's result and, with EngineConfig.OnProbe, a ProbeRefused fact.
+ctx is the context of the probe: the scan's, which in a parallel scan an early stop also ends. The engine sets no deadline of its own. An Authorizer that does not return normally refuses: a panic, and a call of runtime.Goexit, which ends only the goroutine the engine runs the decision on. One that returns nil after ctx ended refuses too, and while it has not returned nothing is sent: when ctx ends first the engine refuses the probe without waiting for the decision, whose answer is then ignored. Such an abandoned decision keeps running and counts against EngineConfig.MaxAbandoned until it returns; at that bound new probes are refused before Authorize is called (RefusedByCapacity). A refusal is the error of the probe's result and, with EngineConfig.OnProbe, a ProbeRefused fact.
 
-The engine calls it on a goroutine of its own, concurrently with EngineConfig.Parallel; it must be safe for concurrent use.
+The engine calls it on a goroutine of its own, with no lock of the engine held, concurrently with EngineConfig.Parallel and with other scans; it must be safe for concurrent use. It may call the engine.
 
 ### type Confidence
 
@@ -246,7 +270,9 @@ Dialer opens the connection of a fingerprinter to addr ("host:port") over networ
 
 ```go
 type Engine struct {
-	// contains filtered or unexported fields
+
+	// the abandoned calls of every scan (MaxAbandoned)
+
 }
 ```
 
@@ -291,6 +317,16 @@ func (e *Engine) Scan(ctx context.Context, target Target) (Report, error)
 ```
 
 Scan validates target and runs the applicable fingerprinters against it. It returns an error only when the target is invalid or no fingerprinter applies; per-protocol failures are in the results.
+
+Scan inspects each probe's error (StopOnRefused), and the methods of an error a fingerprinter returns are the application's. With EngineConfig.Parallel, a panic in one is recovered: the probe's result is kept, the scan goes on as if that probe did not stop it, and the panic is counted (EngineStats.RecoveredPanics) and reported to the Logger with its stack. In a sequential scan it reaches the caller of Scan, on whose goroutine it happens, and the caller may recover it.
+
+#### func (Engine) Stats
+
+```go
+func (e *Engine) Stats() EngineStats
+```
+
+Stats returns the engine's accounting of abandoned calls. It is safe for concurrent use; a nil \*Engine has none.
 
 ### type EngineConfig
 
@@ -364,11 +400,30 @@ type EngineConfig struct {
 
 	// OnProbe, when set, receives the facts of every probe: skipped,
 	// refused, started, finished and withdrawn (ProbeFact), keyed by the
-	// scan and the attempt. It is called synchronously, on a goroutine of
-	// its own for each fact, and the engine waits for it: it must not
-	// block. A panic or runtime.Goexit in it is ignored; it cannot change
-	// what the engine does. Nil reports nothing and costs nothing.
+	// scan and the attempt. It is called on a goroutine of its own for each
+	// fact, and the engine waits for it until the scan's context ends: it
+	// should return at once. A call the engine stopped waiting for keeps
+	// running and counts against MaxAbandoned; later facts of the scan may
+	// then overlap it. Facts that follow the end of the scan's context (the
+	// cancelled probes, the finished fact of an abandoned probe) are not
+	// waited for and may arrive after Scan returns. A fact the engine cannot
+	// deliver at capacity is dropped and counted (EngineStats.DroppedFacts).
+	// A panic or runtime.Goexit in it is ignored; it cannot change what the
+	// engine does. Nil reports nothing and costs nothing.
 	OnProbe func(ProbeFact)
+
+	// MaxAbandoned bounds the application code the engine stopped waiting
+	// for and that has not returned: probes whose context ended while an
+	// Observer, Logger, Dialer, OnProbe or fingerprinter ran, decisions of
+	// Authorize, and OnProbe calls. Each such call keeps one unit of the
+	// engine's budget until its code returns or ends its goroutine, across
+	// scans: Go cannot stop it. While the budget is full, a new probe is
+	// refused at once without calling any application code (a
+	// *RefusedError by RefusedByCapacity, ErrCapacity) and facts are
+	// dropped. Calls that were running when the budget filled can still be
+	// abandoned, so the count can exceed the bound by as many. Zero or
+	// negative means DefaultMaxAbandoned. Engine.Stats reports the count.
+	MaxAbandoned int
 }
 ```
 
@@ -389,6 +444,28 @@ func SafeEngineConfig() EngineConfig
 ```
 
 SafeEngineConfig returns a conservative configuration for production OT networks: DefaultEngineConfig limited to passive probes, the likely protocols of the port first and only, and 250 ms between probes.
+
+### type EngineStats
+
+```go
+type EngineStats struct {
+	// Abandoned is the number of calls the engine stopped waiting for
+	// that have not returned yet: probes, decisions (Authorize) and
+	// OnProbe facts. Each counts until its code returns or ends its
+	// goroutine.
+	Abandoned int
+	// RefusedAtCapacity counts the probes refused with ErrCapacity.
+	RefusedAtCapacity uint64
+	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
+	// engine was at capacity.
+	DroppedFacts uint64
+	// RecoveredPanics counts the panics in methods of a probe's error that
+	// a parallel scan recovered (see Engine.Scan).
+	RecoveredPanics uint64
+}
+```
+
+EngineStats is a snapshot of an engine's accounting of the application code it stopped waiting for (EngineConfig.MaxAbandoned) and of the application panics it recovered.
 
 ### type Exchange
 
@@ -578,7 +655,7 @@ type Logger interface {
 }
 ```
 
-Logger receives debug and diagnostic output. Logging is silent by default. Methods are called synchronously and must not block; with EngineConfig.Parallel they are called from several goroutines at once. A method that does not return normally is recovered where the engine and the fingerprinters call it, and becomes the error of that probe's result (a \*DetectError).
+Logger receives debug and diagnostic output. Logging is silent by default. Methods are called synchronously on the goroutine of the probe that logs, with no lock of the engine held, and should not block; with EngineConfig.Parallel they are called from several goroutines at once. A method that does not return normally is recovered where the engine and the fingerprinters call it, and becomes the error of that probe's result (a \*DetectError). A method still running when the scan's context ends is abandoned like an Observer callback (see Observer).
 
 #### func NewSlogLogger
 
@@ -693,7 +770,7 @@ type Observer interface {
 }
 ```
 
-Observer receives scan progress callbacks, e.g. for audit logs or progress bars. Implementations must be safe for concurrent use when EngineConfig.Parallel is set, and must not block: a callback runs on the goroutine of its probe, with no lock of the engine held, and delays that probe only. It may cancel the scan's context.
+Observer receives scan progress callbacks, e.g. for audit logs or progress bars. Implementations must be safe for concurrent use when EngineConfig.Parallel is set, and should not block: a callback runs on the goroutine of its probe, with no lock of the engine held, and delays that probe only. It may call the engine (Scan, Detect, Plan, Stats) and cancel the scan's context; the engine has no Close. When the scan's context ends while a callback runs, the scan stops waiting for the probe: its result is then an error wrapping ErrAbandoned and the context's error (or the result OnResult was given, when the callback was OnResult), the callback keeps running and counts against EngineConfig.MaxAbandoned, and the probe calls nothing more, the fingerprinter included.
 
 A callback that does not return normally is recovered by the engine, in sequential and in parallel scans, and becomes the error of that probe's result (a \*DetectError of operation "observer"); the scan goes on. That holds for a panic and for runtime.Goexit, which ends the goroutine the engine runs the probe on and no other (the error then wraps ErrCallbackExited, and OnResult is not called for that probe). When OnStart does not return normally the fingerprinter is not run: an observer that records every probe before it is sent sees no probe it did not record. A probe that a decision refuses (Authorize, or Engine.Detect above MaxIntrusiveness) gets no OnStart; its result goes to OnResult.
 
@@ -1043,6 +1120,8 @@ type Registry struct {
 ```
 
 Registry holds fingerprinters, at most one per protocol and network. It is safe for concurrent use. The zero value is an empty registry, ready to use; a nil \*Registry holds nothing and refuses Register.
+
+Register calls a fingerprinter's Info with no lock held and keeps what it returns for Get, All and the duplicate check: no Info runs under the registry's lock, so Info may call the registry.
 
 #### func NewRegistry
 
