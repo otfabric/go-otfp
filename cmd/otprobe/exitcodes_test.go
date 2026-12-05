@@ -53,8 +53,7 @@ func TestOutcome(t *testing.T) {
 	reset := core.ErrorResult(p, &core.DetectError{Protocol: p, Op: "read", Err: errors.New("connection reset by peer")})
 	panicked := core.ErrorResult(p, &core.DetectError{Protocol: p, Op: "detect", Err: errors.New("fingerprinter panicked: boom")})
 	deadline := core.ErrorResult(p, fmt.Errorf("modbus: %w", context.DeadlineExceeded))
-	observerFailed := core.ErrorResult(p, &core.DetectError{Protocol: p, Op: "observer", Err: errors.New("Observer.OnResult did not return normally: boom")})
-	loggerFailed := core.ErrorResult(p, &core.DetectError{Protocol: p, Op: "logger", Err: errors.New("Logger.Debugf did not return normally: boom")})
+	observerFailed := core.ErrorResult(p, &core.DetectError{Protocol: p, Op: "observer", Err: errors.New("Observer.OnStart did not return normally: boom")})
 
 	cases := []struct {
 		name    string
@@ -72,8 +71,7 @@ func TestOutcome(t *testing.T) {
 		{"context deadline", []core.Result{deadline}, exitTimeout},
 		{"panic", []core.Result{panicked}, exitInternal},
 		{"transport beats panic", []core.Result{panicked, refused}, exitTransport},
-		{"observer failed", []core.Result{observerFailed}, exitInternal},
-		{"logger failed", []core.Result{loggerFailed}, exitInternal},
+		{"OnStart failed", []core.Result{observerFailed}, exitInternal},
 		{"nothing probed", nil, exitFindings},
 	}
 	for _, c := range cases {

@@ -478,13 +478,16 @@ func outcome(scans []scan) int {
 
 // resultKind classifies the error of one probe result by the library's
 // typed errors: a dial or I/O failure (refused, unreachable, reset, TLS
-// handshake) is transport, a deadline is timeout, and a fingerprinter or a
-// callback that failed by itself (the engine reports a panic as a
-// DetectError of op "detect", "observer" or "logger") is internal. A probe
-// that the scan's context ended, one the engine stopped waiting for
-// (core.ErrAbandoned) or did not start (a DetectError of the context's
-// error), is a timeout when --deadline ended it; an interrupt is reported
-// by detect itself. Anything else is left to the other results.
+// handshake) is transport, a deadline is timeout, and a fingerprinter or
+// the debug observer's OnStart that failed by itself (the engine reports a
+// panic as a DetectError of op "detect" or "observer") is internal. Since
+// go-otfp v0.14.0 a failing OnResult or Logger is no probe's result: it is
+// counted, and the result stands. A probe that the scan's context or the
+// engine's per-probe bound (EngineConfig.ProbeTimeout) ended, one the
+// engine stopped waiting for (core.ErrAbandoned) or did not start (a
+// DetectError of the context's error), is a timeout when a deadline ended
+// it; an interrupt is reported by detect itself. Anything else is left to
+// the other results.
 func resultKind(err error) kind {
 	if errors.Is(err, core.ErrAbandoned) || isContextEnd(err) {
 		if core.IsTimeout(err) {
@@ -500,7 +503,7 @@ func resultKind(err error) kind {
 	}
 	if de, ok := errors.AsType[*core.DetectError](err); ok && de != nil {
 		switch de.Op {
-		case "detect", "observer", "logger":
+		case "detect", "observer":
 			return kindInternal
 		}
 		return kindTransport
