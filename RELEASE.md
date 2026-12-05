@@ -3,6 +3,33 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.14.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.14.0
+
+`otprobe` is built on go-otfp v0.14.0 (was v0.13.0). The library is unchanged.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.14.0. For `otprobe` users, v0.14.0 changes:
+  - **A bound per probe.** The engine stops waiting for one probe at ten times `--timeout` (`EngineConfig.ProbeTimeout`, which `otprobe` does not set), whatever `--deadline`. A built-in fingerprinter whose waits add up to more, for example against a peer that answers each request just before `--timeout`, now ends there. Such a probe is a timeout: exit `5` when nothing matched or answered, JSON `kind` `timeout`.
+  - **The `--debug` output and the log only observe.** A failure of the `--debug` observer's result line, or of a log line, is counted by the library and no longer becomes the probe's result. Before, it replaced a match with an error and gave exit `10`. The `--debug` observer's start line remains a step of its probe: if it fails, the probe is not sent and is internal (exit `10`); if it blocks, the probe ends at the bound.
+  - **`Fingerprinter.Info`** is called once, when the registry is built. `otprobe`'s fingerprinters are the built-in ones, so nothing changes for it.
+
+### Fixed
+
+- `otprobe` classified a `DetectError` of operation `logger` as internal (exit `10`). go-otfp v0.14.0 no longer produces it, and operation `observer` now means only the start callback; `docs/exitcodes.md` says so.
+
+### Tests
+
+- `cmd/otprobe`:
+  - `TestAFailingObserverKeepsTheOutcome`: a `Logger` and an `Observer.OnResult` that panic leave the match and exit `0`. It fails on go-otfp v0.13.0, where the result was an error.
+  - `TestTheProbeBoundIsATimeout`: a probe abandoned at `ProbeTimeout` under a context that never ends gives exit `5` and JSON `kind` `timeout`.
+  - `TestOutcome`: its observer case is the start callback.
+
+---
+
 ## v0.14.0
 
 **Date:** 2026-12-05

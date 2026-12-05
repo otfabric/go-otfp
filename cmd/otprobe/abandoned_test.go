@@ -118,3 +118,77 @@ func TestAProbeNotStarted(t *testing.T) {
 		t.Errorf("a fingerprinter's DetectError: JSON kind = %q, want io", got)
 	}
 }
+
+// matchFP matches at once, logging through the Logger of its Options.
+type matchFP struct{}
+
+func (matchFP) Info() core.Info {
+	return core.Info{Protocol: core.ProtocolModbus, Network: core.TCP, Ports: []int{502}}
+}
+
+func (matchFP) Detect(_ context.Context, _ core.Target, o core.Options) (core.Result, error) {
+	o.Log().Debugf("otfp: modbus exchange")
+	return core.Match(core.ProtocolModbus, core.ConfidenceCertain, "test"), nil
+}
+
+type panickingLogger struct{}
+
+func (panickingLogger) Debugf(string, ...any) { panic("Debugf") }
+func (panickingLogger) Infof(string, ...any)  { panic("Infof") }
+func (panickingLogger) Warnf(string, ...any)  { panic("Warnf") }
+func (panickingLogger) Errorf(string, ...any) { panic("Errorf") }
+
+type panickingResult struct{}
+
+func (panickingResult) OnStart(core.Protocol, core.Target) {}
+func (panickingResult) OnResult(core.Result)               { panic("OnResult") }
+
+// TestAFailingObserverKeepsTheOutcome: a Logger (the engine's and a
+// fingerprinter's calls) and an Observer.OnResult that panic change no
+// result: the match stands and the exit code is 0, not 10 (internal).
+func TestAFailingObserverKeepsTheOutcome(t *testing.T) {
+	cfg := core.DefaultEngineConfig()
+	cfg.Logger, cfg.Observer = panickingLogger{}, panickingResult{}
+	e := core.NewEngine(core.NewRegistry().MustRegister(matchFP{}), cfg)
+	report, err := e.Scan(context.Background(), core.Target{Host: "127.0.0.1", Port: 502})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(report.Results) != 1 || !report.Results[0].Matched || report.Results[0].Error != nil {
+		t.Fatalf("results = %+v, want the match", report.Results)
+	}
+	if got := outcome([]scan{{report: report}}); got != exitOK {
+		t.Errorf("outcome = %d, want %d", got, exitOK)
+	}
+	if st := e.Stats(); st.FailedObservations == 0 {
+		t.Errorf("stats %+v: the failures are not counted", st)
+	}
+}
+
+// TestTheProbeBoundIsATimeout: under a context that never ends, a probe the
+// engine stops waiting for at its own bound (EngineConfig.ProbeTimeout) is
+// a timeout: exit 5, JSON kind "timeout".
+func TestTheProbeBoundIsATimeout(t *testing.T) {
+	fp := heldFP{release: make(chan struct{})}
+	defer close(fp.release)
+	cfg := core.DefaultEngineConfig()
+	cfg.ProbeTimeout = 20 * time.Millisecond
+	e := core.NewEngine(core.NewRegistry().MustRegister(fp), cfg)
+	report, err := e.Scan(context.Background(), core.Target{Host: "127.0.0.1", Port: 502, Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(report.Results) != 1 || !errors.Is(report.Results[0].Error, core.ErrAbandoned) {
+		t.Fatalf("results = %v, want the abandoned probe", report.Results)
+	}
+	r := report.Results[0]
+	if got := resultKind(r.Error); got != kindTimeout {
+		t.Errorf("resultKind = %q, want %q", got, kindTimeout)
+	}
+	if got := outcome([]scan{{report: report}}); got != exitTimeout {
+		t.Errorf("outcome = %d, want %d", got, exitTimeout)
+	}
+	if got := errorKind(r.Error); got != "timeout" {
+		t.Errorf("JSON kind = %q, want timeout", got)
+	}
+}
