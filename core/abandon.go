@@ -9,38 +9,57 @@ import (
 	"sync/atomic"
 )
 
-// DefaultMaxAbandoned is the number of abandoned calls an engine lets run
-// before it refuses new probes, when EngineConfig.MaxAbandoned is not set.
+// DefaultMaxAbandoned is the number of abandoned calls of each category an
+// engine lets run before it refuses new probes (probes and decisions) or
+// drops observations, when EngineConfig.MaxAbandoned is not set.
 const DefaultMaxAbandoned = 64
 
+// DefaultProbeTimeoutFactor is the bound of one probe when
+// EngineConfig.ProbeTimeout is not set, in multiples of the target's
+// per-operation timeout (Target.EffectiveTimeout). Since v0.14.0.
+const DefaultProbeTimeoutFactor = 10
+
 // RefusedByCapacity is a refusal of a probe because too many abandoned
-// calls of the engine are still running (EngineConfig.MaxAbandoned).
+// probes and decisions of the engine are still running
+// (EngineConfig.MaxAbandoned).
 const RefusedByCapacity = "capacity"
 
-// ErrAbandoned is the cause of the error of a probe whose context ended
-// while application code of the probe was running: an Observer, a Logger, a
-// Dialer, OnProbe or the fingerprinter. The engine stopped waiting for it;
-// the code may still be running, and a fingerprinter that ignores its
-// context may still send. The error also wraps the context's error.
+// ErrAbandoned is the cause of the error of a probe whose context ended, or
+// whose bound (EngineConfig.ProbeTimeout) passed, while application code of
+// the probe was running: Authorize, Observer.OnStart, a Dialer or the
+// fingerprinter. The engine stopped waiting for it; the code may still be
+// running, and a fingerprinter that ignores its context may still send. The
+// error also wraps the context's error (context.DeadlineExceeded at the
+// bound).
 var ErrAbandoned = errors.New("the probe's context ended while application code of the probe ran, and the engine stopped waiting for it")
 
 // ErrCapacity is the cause of a refusal by RefusedByCapacity: the engine's
-// abandoned calls that have not returned reached EngineConfig.MaxAbandoned.
+// abandoned probes and decisions that have not returned reached
+// EngineConfig.MaxAbandoned.
 var ErrCapacity = errors.New("too many abandoned calls of application code are still running")
 
 // EngineStats is a snapshot of an engine's accounting of the application
 // code it stopped waiting for (EngineConfig.MaxAbandoned) and of the
-// application panics it recovered.
+// application failures it contained.
 type EngineStats struct {
-	// Abandoned is the number of calls the engine stopped waiting for
-	// that have not returned yet: probes, decisions (Authorize) and
-	// OnProbe facts. Each counts until its code returns or ends its
-	// goroutine.
+	// Abandoned is the number of calls the engine stopped waiting for that
+	// have not returned yet, of both categories: probes and decisions
+	// (Authorize), counted against MaxAbandoned for new probes, and the
+	// observations of AbandonedObservations. Each counts until its code
+	// returns or ends its goroutine. It also counts the calls of a
+	// connection's method that the session of a built-in fingerprinter
+	// makes when the probe's context ends (Options.AfterFunc) while they
+	// run.
 	Abandoned int
+	// AbandonedObservations is the part of Abandoned that observes and
+	// decides nothing: OnProbe, Observer.OnResult, the Logger. It has a
+	// budget of its own (MaxAbandoned): at its bound observations are
+	// dropped (DroppedFacts) and no probe is refused. Since v0.14.0.
+	AbandonedObservations int
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
-	// engine was at capacity.
+	// observations were at capacity.
 	DroppedFacts uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
 	// a scan recovered (see Engine.Scan).
@@ -49,6 +68,12 @@ type EngineStats struct {
 	// runtime.Goexit while a scan inspected them (see Engine.Scan): the
 	// probe's result was kept and did not stop the scan. Since v0.13.0.
 	ExitedErrorMethods uint64
+	// FailedObservations counts the calls of an observer that panicked or
+	// called runtime.Goexit: Observer.OnResult, and the Logger, whether the
+	// engine or a fingerprinter called it. The probe's result, the scan's
+	// early stop and what is sent are as without the observer. Since
+	// v0.14.0.
+	FailedObservations uint64
 }
 
 // Stats returns the engine's accounting of abandoned calls. It is safe for
@@ -59,21 +84,36 @@ func (e *Engine) Stats() EngineStats {
 	}
 	b := e.budget
 	b.mu.Lock()
-	n := b.abandoned
+	n, o := b.count[catProbe], b.count[catObservation]
 	b.mu.Unlock()
-	return EngineStats{Abandoned: n, RefusedAtCapacity: b.refused.Load(), DroppedFacts: b.dropped.Load(),
-		RecoveredPanics: b.panics.Load(), ExitedErrorMethods: b.exited.Load()}
+	return EngineStats{Abandoned: n + o, AbandonedObservations: o, RefusedAtCapacity: b.refused.Load(),
+		DroppedFacts: b.dropped.Load(), RecoveredPanics: b.panics.Load(), ExitedErrorMethods: b.exited.Load(),
+		FailedObservations: b.failed.Load()}
 }
 
-// budget counts the engine's abandoned calls. It belongs to the Engine and
-// outlives every scan, so a scan never starts with a fresh count while
-// calls of an earlier one still run.
-type budget struct {
-	mu        sync.Mutex // guards abandoned
-	max       int
-	abandoned int
+// category is what an abandoned call counts as. Observations have a budget
+// of their own, so that an observer that blocks never refuses a probe.
+type category uint8
 
-	refused, dropped, panics, exited atomic.Uint64
+const (
+	catProbe       category = iota // probes and decisions
+	catObservation                 // OnProbe, Observer.OnResult, the Logger
+	categories
+	// catNone is library code that waits, under the same context, for
+	// application code counted in a job of its own (OnProbe): abandoning it
+	// counts nothing, and it calls no application code once abandoned.
+	catNone = categories
+)
+
+// budget counts the engine's abandoned calls, by category. It belongs to
+// the Engine and outlives every scan, so a scan never starts with a fresh
+// count while calls of an earlier one still run.
+type budget struct {
+	mu    sync.Mutex // guards count
+	max   int
+	count [categories]int
+
+	refused, dropped, panics, exited, failed atomic.Uint64
 }
 
 func newBudget(max int) *budget {
@@ -83,21 +123,24 @@ func newBudget(max int) *budget {
 	return &budget{max: max}
 }
 
-// admit reports whether new application code may start: fewer abandoned
-// calls than the maximum are running. Every engine that runs a probe has a
-// budget (NewEngine); the zero Engine runs none.
-func (b *budget) admit() bool {
+// admit reports whether new application code of category c may start:
+// fewer abandoned calls of c than the maximum are running. Every engine
+// that runs a probe has a budget (NewEngine); the zero Engine runs none.
+func (b *budget) admit(c category) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.abandoned < b.max
+	return b.count[c] < b.max
 }
 
 // recovered counts a recovered panic.
 func (b *budget) recovered() { b.panics.Add(1) }
 
-func (b *budget) add(n int) {
+func (b *budget) add(c category, n int) {
+	if c >= categories {
+		return
+	}
 	b.mu.Lock()
-	b.abandoned += n
+	b.count[c] += n
 	b.mu.Unlock()
 }
 
@@ -109,33 +152,30 @@ const (
 )
 
 // job is application code that the engine runs on a goroutine of its own
-// and waits for until a context ends. Neither a panic (recovered by the
-// code it runs) nor runtime.Goexit reaches the waiter. A job the waiter
-// abandons counts in its budget until its goroutine ends.
+// and waits for until a context ends. Every context a job is waited for
+// under ends: the engine derives it with the probe's bound
+// (EngineConfig.ProbeTimeout) or an observation's. Neither a panic
+// (recovered by the code it runs) nor runtime.Goexit reaches the waiter. A
+// job the waiter abandons counts in its budget, in the category of the step
+// it was in, until its goroutine ends.
 type job struct {
 	b     *budget
-	mu    sync.Mutex // guards state; attempt uses it for its shared fields
+	mu    sync.Mutex // guards state and cat; attempt uses it for its shared fields
 	state int
-	// done is closed when the job ends; nil when the waiter's context can
-	// never end, and then wg is waited for instead, which allocates
-	// nothing.
-	done chan struct{}
-	wg   sync.WaitGroup
+	cat   category // what an abandon counts as: the current step's
+	took  category // what the abandon counted as
+	done  chan struct{}
 }
 
-// init prepares j for one run waited for under ctx.
-func (j *job) init(b *budget, ctx context.Context) {
-	j.b = b
-	if ctx.Done() != nil {
-		j.done = make(chan struct{})
-	} else {
-		j.wg.Add(1)
-	}
+// init prepares j for one run of category c.
+func (j *job) init(b *budget, c category) {
+	j.b, j.cat = b, c
+	j.done = make(chan struct{})
 }
 
-func newJob(b *budget, ctx context.Context) *job {
+func newJob(b *budget, c category) *job {
 	j := &job{}
-	j.init(b, ctx)
+	j.init(b, c)
 	return j
 }
 
@@ -151,26 +191,18 @@ func (j *job) start(fn func()) {
 func (j *job) exit() {
 	j.mu.Lock()
 	if j.state == jobAbandoned {
-		j.b.add(-1)
+		j.b.add(j.took, -1)
 	} else {
 		j.state = jobDone
 	}
 	j.mu.Unlock()
-	if j.done != nil {
-		close(j.done)
-	} else {
-		j.wg.Done()
-	}
+	close(j.done)
 }
 
-// wait waits for the job until ctx ends. It reports true when it abandoned
-// the job, which then counts in the budget until it ends, and false when
-// the job ended first.
+// wait waits for the job until ctx ends; ctx always ends (see job). It
+// reports true when it abandoned the job, which then counts in the budget
+// until it ends, and false when the job ended first.
 func (j *job) wait(ctx context.Context) bool {
-	if j.done == nil {
-		j.wg.Wait()
-		return false
-	}
 	select {
 	case <-j.done:
 		return false
@@ -181,8 +213,8 @@ func (j *job) wait(ctx context.Context) bool {
 	if j.state == jobDone {
 		return false
 	}
-	j.state = jobAbandoned
-	j.b.add(1)
+	j.state, j.took = jobAbandoned, j.cat
+	j.b.add(j.took, 1)
 	return true
 }
 

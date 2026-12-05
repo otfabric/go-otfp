@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -143,5 +144,28 @@ func TestTargetEdges(t *testing.T) {
 	}
 	if _, err := ParseTarget("h:http"); err == nil {
 		t.Fatal("non-numeric port")
+	}
+}
+
+// TestProbeBound: the bound of one probe is EngineConfig.ProbeTimeout, or
+// DefaultProbeTimeoutFactor times the target's timeout, saturated so that
+// a very long timeout never wraps to an immediate end.
+func TestProbeBound(t *testing.T) {
+	e := NewEngine(NewRegistry(), EngineConfig{})
+	if got := e.probeBound(Target{}); got != DefaultProbeTimeoutFactor*DefaultTimeout {
+		t.Errorf("default: %v", got)
+	}
+	if got := e.probeBound(Target{Timeout: time.Second}); got != 10*time.Second {
+		t.Errorf("1s target: %v", got)
+	}
+	if got := e.probeBound(Target{Timeout: math.MaxInt64 / 2}); got != math.MaxInt64 {
+		t.Errorf("saturated: %v", got)
+	}
+	e = NewEngine(NewRegistry(), EngineConfig{ProbeTimeout: 3 * time.Second})
+	if got := e.probeBound(Target{Timeout: time.Hour}); got != 3*time.Second {
+		t.Errorf("configured: %v", got)
+	}
+	if got := e.observationBound(Target{Timeout: time.Hour}); got != 3*time.Second {
+		t.Errorf("observation: %v", got)
 	}
 }

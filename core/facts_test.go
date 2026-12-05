@@ -43,20 +43,22 @@ func (f exitFP) Detect(context.Context, Target, Options) (Result, error) {
 }
 
 // A callback or a fingerprinter that calls runtime.Goexit ends the probe's
-// goroutine only: Scan returns, every probe has a result, the one that
-// exited says so, and the facts end with Finished.
+// goroutine only: Scan returns, every probe has a result, and the facts end
+// with Finished. A fingerprinter or OnStart that exited ends its probe, and
+// its result says so; an observer (OnResult, the Logger) that exited
+// changes no result and is counted.
 func TestGoexitEndsOneProbeOnly(t *testing.T) {
 	type tc struct {
 		cfg      func(*EngineConfig)
 		fps      func() []Fingerprinter
 		exited   Protocol
 		op, name string
+		observed bool // only an observer exited: no result changes
 	}
 	cases := map[string]tc{
-		"OnStart": {cfg: func(c *EngineConfig) { c.Observer = exitObserver{start: ProtocolS7} }, exited: ProtocolS7, op: "observer", name: "Observer.OnStart"},
-		"OnResult": {cfg: func(c *EngineConfig) { c.Observer = exitObserver{result: ProtocolS7} }, exited: ProtocolS7,
-			op: "observer", name: "Observer.OnResult"},
-		"Logger": {cfg: func(c *EngineConfig) { c.Logger = exitLogger{NopLogger()} }, op: "logger", name: "Logger.Debugf"},
+		"OnStart":  {cfg: func(c *EngineConfig) { c.Observer = exitObserver{start: ProtocolS7} }, exited: ProtocolS7, op: "observer", name: "Observer.OnStart"},
+		"OnResult": {cfg: func(c *EngineConfig) { c.Observer = exitObserver{result: ProtocolS7} }, observed: true},
+		"Logger":   {cfg: func(c *EngineConfig) { c.Logger = exitLogger{NopLogger()} }, observed: true},
 		"fingerprinter": {fps: func() []Fingerprinter {
 			return append(wireFPs()[:2:2], exitFP{info: Info{Protocol: ProtocolMMS, Network: TCP, Priority: 3}})
 		}, exited: ProtocolMMS, op: "detect", name: "the fingerprinter"},
@@ -78,9 +80,10 @@ func TestGoexitEndsOneProbeOnly(t *testing.T) {
 					if c.fps != nil {
 						fps = c.fps()
 					}
+					e := NewEngine(NewRegistry().MustRegister(fps...), cfg)
 					done := make(chan Report, 1)
 					go func() {
-						rep, _ := NewEngine(NewRegistry().MustRegister(fps...), cfg).Scan(context.Background(), l.target())
+						rep, _ := e.Scan(context.Background(), l.target())
 						done <- rep
 					}()
 					var rep Report
@@ -92,8 +95,22 @@ func TestGoexitEndsOneProbeOnly(t *testing.T) {
 					if len(rep.Results) != 3 {
 						t.Fatalf("%d results: %v", len(rep.Results), rep.Results)
 					}
+					if want := map[bool]uint64{true: 1}[c.observed]; c.cfg != nil && c.observed {
+						if name == "Logger" {
+							want = 3 // the engine's line about each result
+						}
+						if got := e.Stats().FailedObservations; got != want {
+							t.Errorf("FailedObservations = %d, want %d", got, want)
+						}
+					}
 					for _, r := range rep.Results {
-						exited := c.exited == ProtocolUnknown || r.Protocol == c.exited
+						if c.observed {
+							if !r.Matched || r.Error != nil {
+								t.Errorf("%s: %v (%v); an observer that exited changed the result", r.Protocol, r, r.Error)
+							}
+							continue
+						}
+						exited := r.Protocol == c.exited
 						var de *DetectError
 						isExit := errors.As(r.Error, &de) && de.Op == c.op && errors.Is(r.Error, ErrCallbackExited) &&
 							strings.Contains(r.Error.Error(), c.name)
@@ -296,11 +313,14 @@ func (stubFP) Detect(context.Context, Target, Options) (Result, error) {
 }
 
 // The allocation budget of the engine's own path, with no decision point
-// and no observation set, measured with go1.27.4 darwin/arm64: 4 for
-// Detect and 12 for a Scan of one probe (13 under the race detector).
-// v0.10.0 made 2 and 10 (11); the two more are the probe's goroutine, which
+// and no observation set, measured with go1.27.4 and go1.26.11
+// darwin/arm64: 8 for Detect and 14 for a Scan of one probe, with and
+// without the race detector. v0.10.0 made 2 and 10 (11); v0.11.0 to
+// v0.13.1 made 4 and 12 (13): the two more are the probe's goroutine, which
 // makes runtime.Goexit in a fingerprinter or callback end that probe only.
-// Authorize and OnProbe unset add nothing.
+// Since v0.14.0 the probe's context carries its bound (ProbeTimeout) and
+// the probe's job a channel: four more for Detect, two for Scan. Authorize
+// and OnProbe unset add nothing.
 func TestUnsetPathAllocationBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocation budget")
@@ -308,11 +328,11 @@ func TestUnsetPathAllocationBudget(t *testing.T) {
 	e := NewEngine(NewRegistry().MustRegister(stubFP{}), DefaultEngineConfig())
 	tg := Target{Host: "127.0.0.1", Port: 502}
 	ctx := context.Background()
-	if n := testing.AllocsPerRun(200, func() { _, _ = e.Detect(ctx, tg, ProtocolModbus) }); n > 4 {
-		t.Errorf("Detect: %v allocations, budget 4", n)
+	if n := testing.AllocsPerRun(200, func() { _, _ = e.Detect(ctx, tg, ProtocolModbus) }); n > 8 {
+		t.Errorf("Detect: %v allocations, budget 8", n)
 	}
-	if n := testing.AllocsPerRun(200, func() { _, _ = e.Scan(ctx, tg) }); n > 12+raceAllocs {
-		t.Errorf("Scan: %v allocations, budget %d", n, 12+raceAllocs)
+	if n := testing.AllocsPerRun(200, func() { _, _ = e.Scan(ctx, tg) }); n > 14 {
+		t.Errorf("Scan: %v allocations, budget 14", n)
 	}
 }
 

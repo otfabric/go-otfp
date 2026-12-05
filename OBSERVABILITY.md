@@ -1,7 +1,11 @@
 # Observability
 
 go-otfp is silent by default. Four hooks expose what a scan is doing. They
-take no part in detection: a hook that returns normally changes no result.
+take no part in detection: the `Logger`, `Observer.OnResult` and `OnProbe`
+change no result, no early stop and nothing a scan sends, whether they
+return, fail or block (since v0.14.0). `Observer.OnStart` is the exception
+on purpose: it is an audit gate, and a probe it does not let through is not
+sent.
 
 ## Logger
 
@@ -12,10 +16,13 @@ Set `EngineConfig.Logger` (or `Options.Logger` for a lone fingerprinter).
 debug level the engine logs each probe and its result, and sessions log the
 bytes they send and receive. Of the datagrams a UDP round trip discards, the
 first four are logged with their bytes and the rest as one count. A `Logger`
-is called synchronously, from several goroutines with `Parallel`; a method
-that does not return normally (a panic, or `runtime.Goexit`) is recovered
-and becomes the error of that probe's result, and that probe's connection
-is closed.
+is called synchronously, from several goroutines with `Parallel`. It only
+observes: a method that panics is recovered and counted
+(`Stats().FailedObservations`), and the probe goes on with its result as
+without it; so does one that calls `runtime.Goexit` where the engine logs a
+result. Inside a fingerprinter the `Logger` is a step of the probe: one
+that blocks there holds the probe until its bound, and one that calls
+`runtime.Goexit` there ends the probe (LIMITATIONS.md).
 
 ```go
 cfg := core.DefaultEngineConfig()
@@ -35,15 +42,26 @@ trails or counters.
 A callback runs on the goroutine of its probe, with no lock of the engine
 held: it may call the engine (`Config`, `Detect`), and it may cancel the
 scan's context to end the scan. A slow callback delays its own probe only.
-A callback that does not return normally is recovered, in sequential and in
-parallel scans, and becomes the error of that probe's result (a
-`*core.DetectError` of operation `observer`); the scan goes on. Each probe
-runs on a goroutine of the engine's own (since v0.11.0), so a callback, a
-`Logger`, a `Dialer` or a fingerprinter that calls `runtime.Goexit` (a test
-helper's `t.FailNow`) ends that goroutine only: the result's error wraps
-`core.ErrCallbackExited`, `OnResult` is not called for it, and the scan goes
-on. When `OnStart` does not return normally the fingerprinter is not run, so
-an audit trail that records every probe before it is sent never misses one.
+Each probe runs on a goroutine of the engine's own (since v0.11.0), so a
+callback, a `Dialer` or a fingerprinter that calls `runtime.Goexit` (a test
+helper's `t.FailNow`) ends no other goroutine.
+
+- **`OnStart` is an audit gate, and it fails closed.** When it panics,
+  calls `runtime.Goexit`, or outlasts the probe's context or bound, the
+  fingerprinter is not run and nothing of the probe is sent, so an audit
+  trail that records every probe before it is sent never misses one. The
+  probe's result is a `*core.DetectError` of operation `observer` (wrapping
+  `core.ErrCallbackExited` for a Goexit, `core.ErrAbandoned` when it was
+  abandoned); `OnResult` is not called for it.
+- **`OnResult` only observes** (since v0.14.0). It is called once the
+  probe's result is settled and the scan has decided whether that result
+  stops it. One that panics or calls `runtime.Goexit` is recovered and
+  counted (`FailedObservations`); one that blocks is abandoned at the
+  probe's context or bound and counted (`AbandonedObservations`). Either way
+  the probe's result, the early stop, `Report.Best` and what the scan sends
+  are as without it. Before v0.14.0 a failing `OnResult` replaced the
+  probe's result with a `*core.DetectError` of operation `observer`.
+
 A probe a decision refuses gets no `OnStart`; its result goes to
 `OnResult`.
 
@@ -51,18 +69,25 @@ A probe a decision refuses gets no `OnStart`; its result goes to
 
 Since v0.12.0 the engine waits for a hook (`Observer`, `Logger`, `OnProbe`,
 `Authorize`, a `Dialer`, a fingerprinter) only until the probe's context
-ends. A hook still running then is abandoned: `Scan` and `Detect` return,
-the probe's result wraps `core.ErrAbandoned` and the context's error, and
-nothing the hook returns later is reported. The hook keeps running; the
-engine counts it until it returns. `Engine.Stats()` reports:
+ends, and since v0.14.0 at most the probe's bound (`EngineConfig.ProbeTimeout`,
+by default ten times the target's per-operation timeout), whatever the
+scan's context; a delivery to `OnProbe` at most one per-operation timeout.
+A hook still running then is abandoned: `Scan` and `Detect` return, the
+probe's result wraps `core.ErrAbandoned` and the context's error unless it
+was already settled, and nothing the hook returns later is reported. The
+hook keeps running; the engine counts it until it returns, in one of two
+categories, each bounded by `MaxAbandoned` (default 64): probes and
+decisions, and observations. `Engine.Stats()` reports:
 
 | Field | Meaning |
 |---|---|
-| `Abandoned` | calls the engine stopped waiting for that have not returned |
-| `RefusedAtCapacity` | probes refused because `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"` |
-| `DroppedFacts` | `ProbeFact`s not given to `OnProbe` because the engine was at capacity |
+| `Abandoned` | calls the engine stopped waiting for that have not returned, both categories; also the calls of a `Dialer` connection's method that a built-in fingerprinter's session makes when the probe's context ends (`Options.AfterFunc`, v0.14.0), while they run |
+| `AbandonedObservations` | the part of `Abandoned` that only observes: `OnProbe`, `Observer.OnResult`, the `Logger` (v0.14.0) |
+| `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Abandoned observations never refuse a probe (v0.14.0) |
+| `DroppedFacts` | `ProbeFact`s not given to `OnProbe` because the observations were at capacity |
 | `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack |
 | `ExitedErrorMethods` | methods of a probe's error that called `runtime.Goexit` while a scan inspected them (v0.13.0); the probe's result is kept |
+| `FailedObservations` | calls of `Observer.OnResult` or the `Logger` that panicked or called `runtime.Goexit` (v0.14.0); the probe's result is kept |
 
 Facts that follow the end of a scan's context (the abandoned probe's
 `ProbeFinished`, the `SkipCancelled` skips) are delivered without being
@@ -106,15 +131,22 @@ normally); `ProbeWithdrawn` may follow.
   the protocol is the result itself (no match, `InvalidResponseError`). A
   fingerprinter of your own notes anomalies with `Options.Note`.
 - **Delivery.** Synchronous: each fact on a goroutine of its own, which the
-  probe waits for; with `Parallel` from several probes at once. It must not
-  block. The engine owns no queue and drops nothing.
+  probe waits for until its context ends or one per-operation timeout
+  passes; with `Parallel` from several probes at once. It must not block.
+  The engine owns no queue. A call it stopped waiting for counts in the
+  observations' budget (`AbandonedObservations`); at that budget's bound
+  facts are dropped and counted (`DroppedFacts`), and no probe is refused.
 - **It cannot change an outcome.** A fact is a copy; `Target.TLS` and `Err`
-  are shared. A panic or `runtime.Goexit` in `OnProbe` is ignored, and the
-  probe goes on as it would without it.
+  are shared. A panic or `runtime.Goexit` in `OnProbe` is ignored, and one
+  that blocks is abandoned: the probe goes on as it would without it. Only
+  the end of the probe's context while `ProbeStarted` is delivered stops
+  the probe before its fingerprinter, as the end of the context does
+  anyway.
 - **Cost.** Unset, `OnProbe` costs nothing: the engine's own path makes the
-  allocations it makes without it (`TestUnsetPathAllocationBudget`: 4 for a
-  `Detect`, 12 for a `Scan` of one probe with go1.27.4; v0.10.0 made 2 and
-  10, and the two more are the goroutine each probe now runs on). Set, it
+  allocations it makes without it (`TestUnsetPathAllocationBudget`: 8 for a
+  `Detect`, 14 for a `Scan` of one probe with go1.27.4 and go1.26.11;
+  v0.10.0 made 2 and 10, v0.11.0 to v0.13.1 4 and 12: the goroutine each
+  probe runs on, and since v0.14.0 the probe's bound). Set, it
   counts each connection's octets with one atomic addition per read or
   write.
 

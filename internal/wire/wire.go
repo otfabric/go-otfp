@@ -158,11 +158,11 @@ func newSession(ctx context.Context, p core.Protocol, addr string, conn net.Conn
 	// Unblock pending I/O when the scan is cancelled. Every operation also
 	// re-checks the context after arming its own deadline (see arm), since
 	// that deadline would otherwise override the one set here.
-	// The hook runs on its own goroutine, where a caller Dialer's conn
-	// whose SetDeadline does not return normally would end the process:
-	// recover it (the operations still fail on the context's error).
-	s.stop = context.AfterFunc(ctx, func() {
-		defer func() { _ = recover() }()
+	// The hook calls a method of the Dialer's connection, which is
+	// application code, on a goroutine of its own: core.Options.AfterFunc
+	// recovers it, counts it in the engine's budget while it runs, and has
+	// Close wait for it at most one timeout.
+	s.stop = opts.AfterFunc(ctx, timeout, func() {
 		_ = conn.SetDeadline(time.Unix(1, 0))
 	})
 	return s

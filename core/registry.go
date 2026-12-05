@@ -12,9 +12,12 @@ import (
 // safe for concurrent use. The zero value is an empty registry, ready to
 // use; a nil *Registry holds nothing and refuses Register.
 //
-// Register calls a fingerprinter's Info with no lock held and keeps what it
-// returns for Get, All and the duplicate check: no Info runs under the
-// registry's lock, so Info may call the registry.
+// Register calls a fingerprinter's Info once, with no lock held, and keeps
+// what it returns: Get, All, Plan, Protocols and the engine go by that
+// Info and never call Info again. No Info runs under the registry's lock,
+// so Info may call the registry; an Info that would block, panic or end
+// its goroutine later has no effect, since it is not called (since
+// v0.14.0).
 type Registry struct {
 	mu      sync.RWMutex
 	entries []entry
@@ -73,29 +76,19 @@ func (r *Registry) MustRegister(fps ...Fingerprinter) *Registry {
 
 // Get returns the fingerprinter for protocol p over network n, or nil.
 func (r *Registry) Get(p Protocol, n Network) Fingerprinter {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, e := range r.entries {
-		if e.info.Protocol == p && e.info.Network == n {
-			return e.fp
-		}
-	}
-	return nil
+	en, _ := r.get(p, n)
+	return en.fp
 }
 
 // All returns every fingerprinter, ordered by Priority then protocol. The
 // slice is the caller's.
 func (r *Registry) All() []Fingerprinter {
-	if r == nil {
+	all := r.all()
+	if all == nil {
 		return nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]Fingerprinter, len(r.entries))
-	for i, e := range r.entries {
+	out := make([]Fingerprinter, len(all))
+	for i, e := range all {
 		out[i] = e.fp
 	}
 	return out
@@ -104,8 +97,8 @@ func (r *Registry) All() []Fingerprinter {
 // Protocols returns the distinct protocols registered, in numeric order.
 func (r *Registry) Protocols() []Protocol {
 	seen := map[Protocol]bool{}
-	for _, fp := range r.All() {
-		seen[fp.Info().Protocol] = true
+	for _, en := range r.all() {
+		seen[en.info.Protocol] = true
 	}
 	out := make([]Protocol, 0, len(seen))
 	for p := range seen {
@@ -118,21 +111,56 @@ func (r *Registry) Protocols() []Protocol {
 // Plan returns the fingerprinters that apply to target, in the order the
 // engine runs them: those of target.Network only; first those whose
 // well-known ports include target.Port, then the rest, each group by
-// Priority.
+// Priority. It goes by the Info each fingerprinter reported at Register.
 func (r *Registry) Plan(target Target) []Fingerprinter {
-	var likely, rest []Fingerprinter
-	for _, fp := range r.All() {
-		info := fp.Info()
-		if info.Network != target.Network {
+	plan := r.plan(target)
+	out := make([]Fingerprinter, len(plan))
+	for i, en := range plan {
+		out[i] = en.fp
+	}
+	return out
+}
+
+// plan is Plan with each fingerprinter's Info from Register: the engine
+// calls no Info after Register (see Registry).
+func (r *Registry) plan(target Target) []entry {
+	var likely, rest []entry
+	for _, en := range r.all() {
+		if en.info.Network != target.Network {
 			continue
 		}
-		if hasPort(info.Ports, target.Port) {
-			likely = append(likely, fp)
+		if hasPort(en.info.Ports, target.Port) {
+			likely = append(likely, en)
 		} else {
-			rest = append(rest, fp)
+			rest = append(rest, en)
 		}
 	}
 	return append(likely, rest...)
+}
+
+// all returns a copy of the entries, in the order of All.
+func (r *Registry) all() []entry {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.entries)
+}
+
+// get returns the entry for protocol p over network n.
+func (r *Registry) get(p Protocol, n Network) (entry, bool) {
+	if r == nil {
+		return entry{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, e := range r.entries {
+		if e.info.Protocol == p && e.info.Network == n {
+			return e, true
+		}
+	}
+	return entry{}, false
 }
 
 // before reports whether a fingerprinter with info a runs before one with b:

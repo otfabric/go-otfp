@@ -58,10 +58,11 @@ func resultOf(t *testing.T, rep Report, p Protocol) Result {
 	return Result{}
 }
 
-// A callback of the caller's that does not return normally ends its probe
-// with an error, in sequential and in parallel scans: Scan returns, the
-// other probes run, and a fingerprinter whose OnStart did not return is not
-// run.
+// Observer.OnStart is an audit gate that fails closed, and OnResult only
+// observes: in sequential and in parallel scans, a fingerprinter whose
+// OnStart did not return normally is not run and its result says so, while
+// a probe whose OnResult did not return normally keeps its result, and the
+// failure is counted. Scan returns and the other probes run.
 func TestObserverThatDoesNotReturnNormally(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
 		name := map[bool]string{false: "sequential", true: "parallel"}[parallel]
@@ -78,41 +79,63 @@ func TestObserverThatDoesNotReturnNormally(t *testing.T) {
 			if a.calls != 0 || b.calls != 1 || c.calls != 1 {
 				t.Errorf("fingerprinters called %d, %d, %d times; want 0 (OnStart did not return), 1, 1", a.calls, b.calls, c.calls)
 			}
-			for p, want := range map[Protocol]string{
-				ProtocolModbus: "Observer.OnStart did not return normally: OnStart of the test",
-				ProtocolS7:     "Observer.OnResult did not return normally: OnResult of the test",
-			} {
-				r := resultOf(t, rep, p)
-				var de *DetectError
-				if r.Matched || !errors.As(r.Error, &de) || de.Op != "observer" || de.Protocol != p || !strings.HasSuffix(r.Error.Error(), want) {
-					t.Errorf("%s: %v with error %v; want a DetectError of operation observer ending in %q", p, r, r.Error, want)
-				}
-				if r.DetectionID == "" || r.Timestamp.IsZero() {
-					t.Errorf("%s: the result has no identifier or time: %+v", p, r)
-				}
+			r := resultOf(t, rep, ProtocolModbus)
+			var de *DetectError
+			const want = "Observer.OnStart did not return normally: OnStart of the test"
+			if r.Matched || !errors.As(r.Error, &de) || de.Op != "observer" || de.Protocol != ProtocolModbus || !strings.HasSuffix(r.Error.Error(), want) {
+				t.Errorf("the gated probe: %v with error %v; want a DetectError of operation observer ending in %q", r, r.Error, want)
 			}
-			if r := resultOf(t, rep, ProtocolMMS); !r.Matched || r.Error != nil || rep.Best.Protocol != ProtocolMMS {
+			if r.DetectionID == "" || r.Timestamp.IsZero() {
+				t.Errorf("the gated probe has no identifier or time: %+v", r)
+			}
+			if r := resultOf(t, rep, ProtocolS7); !r.Matched || r.Error != nil || r.Confidence != ConfidenceCertain {
+				t.Errorf("the probe whose OnResult failed: %v (%v); want its match", r, r.Error)
+			}
+			if r := resultOf(t, rep, ProtocolMMS); !r.Matched || r.Error != nil || rep.Best.Protocol != ProtocolS7 {
 				t.Errorf("the probe whose callbacks returned: %v, best %v", r, rep.Best)
 			}
 			if len(obs.started) != 3 || len(obs.done) != 3 {
 				t.Errorf("observer saw %d starts and %d results, want 3 and 3", len(obs.started), len(obs.done))
 			}
+			if st := e.Stats(); st.FailedObservations != 1 {
+				t.Errorf("FailedObservations = %d, want 1 (OnResult; a failed OnStart is the result)", st.FailedObservations)
+			}
 		})
 	}
 }
 
+// loggingFP logs through the Logger of its Options, as the built-in
+// fingerprinters' sessions do, and then matches.
+type loggingFP struct{ info Info }
+
+func (f loggingFP) Info() Info { return f.info }
+func (f loggingFP) Detect(_ context.Context, _ Target, o Options) (Result, error) {
+	o.Log().Debugf("otfp: %s exchange", f.info.Protocol.Slug())
+	return Match(f.info.Protocol, ConfidenceCertain, "logged"), nil
+}
+
+// A Logger only observes: one that panics where the engine calls it, and
+// where a fingerprinter calls the Logger of its Options, changes no result;
+// each failure is counted.
 func TestLoggerThatDoesNotReturnNormally(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
-		fp := &fakeFP{info: Info{Protocol: ProtocolModbus, Network: TCP}, result: mod(ProtocolModbus, ConfidenceCertain)}
-		e := NewEngine(NewRegistry().MustRegister(fp), EngineConfig{Parallel: parallel, Logger: failingLogger{NopLogger()}})
+		fps := []Fingerprinter{
+			&fakeFP{info: Info{Protocol: ProtocolModbus, Network: TCP}, result: mod(ProtocolModbus, ConfidenceCertain)},
+			loggingFP{info: Info{Protocol: ProtocolS7, Network: TCP}},
+		}
+		e := NewEngine(NewRegistry().MustRegister(fps...), EngineConfig{Parallel: parallel, Logger: failingLogger{NopLogger()}})
 		rep, err := e.Scan(context.Background(), loopback)
-		if err != nil || len(rep.Results) != 1 {
+		if err != nil || len(rep.Results) != 2 {
 			t.Fatalf("parallel %v: %v, %d results", parallel, err, len(rep.Results))
 		}
-		var de *DetectError
-		if r := rep.Results[0]; r.Matched || !errors.As(r.Error, &de) || de.Op != "logger" ||
-			r.Error.Error() != "modbus logger: Logger.Debugf did not return normally: non-error value" {
-			t.Errorf("parallel %v: %v with error %v; want a DetectError of operation logger", parallel, r, r.Error)
+		for _, r := range rep.Results {
+			if !r.Matched || r.Error != nil || r.Confidence != ConfidenceCertain {
+				t.Errorf("parallel %v: %v with error %v; want its match", parallel, r, r.Error)
+			}
+		}
+		// The engine's line about each result, and the fingerprinter's.
+		if st := e.Stats(); st.FailedObservations != 3 {
+			t.Errorf("parallel %v: FailedObservations = %d, want 3", parallel, st.FailedObservations)
 		}
 	}
 }

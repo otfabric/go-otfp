@@ -142,7 +142,7 @@ func (e *Engine) decide(ctx context.Context, p Probe) error {
 		returned bool
 	)
 	authorize := e.config.Authorize
-	j := newJob(e.budget, ctx)
+	j := newJob(e.budget, catProbe)
 	j.start(func() {
 		defer func() {
 			if v := recover(); v != nil {
@@ -187,8 +187,8 @@ func (e *Engine) Plan(target Target) ([]Probe, error) {
 		return nil, ErrNoFingerprinters
 	}
 	out := make([]Probe, len(plan))
-	for i, fp := range plan {
-		out[i] = e.probe(fp.Info(), target, "", "")
+	for i, en := range plan {
+		out[i] = e.probe(en.info, target, "", "")
 	}
 	return out, nil
 }

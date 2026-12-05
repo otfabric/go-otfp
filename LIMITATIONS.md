@@ -82,8 +82,26 @@ What the application can decide and observe, and where that ends
   window, …) end a probe as documented there and are not reported as facts.
 - **No dry run in the CLI.** `Engine.Plan` returns what a scan would
   consider; `otprobe` has no flag for it yet.
-- **No deadline of its own** for a decision: `Authorize` runs until it
-  returns or the scan's context ends.
+- **A Logger called by a fingerprinter is a step of the probe.** The
+  engine's own `Logger` calls only observe, but a fingerprinter logs while
+  it probes (the built-in ones through `wire.Session`): a `Logger` that
+  blocks there holds the probe until its bound (`ProbeTimeout`), and one
+  that calls `runtime.Goexit` there ends the probe with
+  `ErrCallbackExited`. A `Logger` that panics there is recovered and
+  counted, and the probe goes on.
+- **`MaxAbandoned` is checked when a probe starts.** A unit is taken when a
+  call is abandoned, so calls that were running when a category filled can
+  still be abandoned: the count can exceed the bound by the number of
+  probes running at that moment, which concurrent `Scan`s on one engine do
+  not bound.
+- **`MaxConcurrency` after an early stop.** In a parallel scan, a probe the
+  early stop cancelled gives its slot back when the engine stops waiting
+  for it; a fingerprinter of the application's that ignores its context may
+  still hold its connection while a refinement starts.
+- **Abandoned or timed out at the deadline.** A probe still in I/O when its
+  context ends is usually reported as abandoned (`ErrAbandoned`), not as a
+  timeout, although a built-in fingerprinter ends at once: the engine stops
+  waiting as soon as the context ends. Both wrap the context's error.
 
 ## Effect on the target
 

@@ -222,25 +222,30 @@ func (c meteredConn) Write(b []byte) (int, error) {
 }
 
 // fact delivers f to OnProbe, which is set, on a goroutine of its own and
-// waits for it until ctx ends, so that neither a panic nor runtime.Goexit in
-// it reaches the probe and a blocking OnProbe does not hold the scan past
-// its context. A call it stops waiting for counts in the engine's budget of
-// abandoned calls until it returns; at capacity the fact is dropped and
-// counted (EngineStats.DroppedFacts). It reports whether it stopped
-// waiting because ctx ended.
+// waits for it until ctx ends or the observation's bound
+// (observationBound) passes, so that neither a panic nor runtime.Goexit in
+// it reaches the probe and a blocking OnProbe holds nothing for longer. A
+// call it stops waiting for counts in the engine's budget of abandoned
+// observations until it returns; at that budget's bound the fact is
+// dropped and counted (EngineStats.DroppedFacts), and no probe is refused.
+// It reports whether it stopped waiting because ctx ended: a probe whose
+// OnProbe outlasts only the bound goes on.
 func (e *Engine) fact(ctx context.Context, f ProbeFact) bool {
 	return e.facts(ctx, []ProbeFact{f})
 }
 
-// facts delivers fs in order on one goroutine, as fact does. It reports
-// whether it stopped waiting for OnProbe because ctx ended.
+// facts delivers fs, which are about one target, in order on one goroutine,
+// as fact does.
 func (e *Engine) facts(ctx context.Context, fs []ProbeFact) bool {
-	if !e.budget.admit() {
+	if len(fs) == 0 {
+		return false
+	}
+	if !e.budget.admit(catObservation) {
 		e.budget.dropped.Add(uint64(len(fs)))
 		return false
 	}
 	on := e.config.OnProbe
-	j := newJob(e.budget, ctx)
+	j := newJob(e.budget, catObservation)
 	j.start(func() {
 		for _, f := range fs {
 			func() {
@@ -249,5 +254,7 @@ func (e *Engine) facts(ctx context.Context, fs []ProbeFact) bool {
 			}()
 		}
 	})
-	return j.wait(ctx)
+	wctx, cancel := context.WithTimeout(ctx, e.observationBound(fs[0].Target))
+	defer cancel()
+	return j.wait(wctx) && ctx.Err() != nil
 }
