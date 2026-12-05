@@ -704,9 +704,9 @@ func (a *attempt) exited() {
 	case phaseLog, phaseResult:
 		a.e.budget.failed.Add(1)
 		a.phase++
-	default:
-		a.phase = phaseDone
 	}
+	// phaseFinished calls no application code on this goroutine: OnProbe
+	// runs in a job of its own (fact).
 }
 
 // probe runs the first phase of one probe, keeping a.r current so that a

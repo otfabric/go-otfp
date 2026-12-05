@@ -61,7 +61,7 @@ The notes of v0.12.0 and the documentation of v0.12.0 to v0.13.1 claimed more th
   - `TestScanWithoutDeadlineIsBounded`: `context.Background()`, sequential and parallel, the default and a configured `ProbeTimeout`.
   - `TestOnStartIsAnAuditGate`: `OnStart` that panics, calls `runtime.Goexit` or blocks, sequential and parallel; the probe is not sent.
 - `core`:
-  - `TestProbeBound`.
+  - `TestProbeBound`; `TestAfterFunc` (stopped before the context ends, at capacity, returning within and outlasting the bound); `TestHelperGuards`.
   - `TestObserverThatDoesNotReturnNormally`, `TestLoggerThatDoesNotReturnNormally` and `TestGoexitEndsOneProbeOnly` now assert that a failing `OnResult` or `Logger` keeps the result.
   - `TestC05AtCapacityRefusesPromptly` asserts that a refused probe's fact is delivered.
 
