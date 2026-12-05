@@ -196,9 +196,11 @@ var (
 // context ends, and no longer: Detect returns then, with an error wrapping
 // ErrAbandoned and the context's error (a refusal for a pending decision),
 // the blocked call stays counted in Stats until it returns, and meanwhile
-// another probe on the same engine runs (OTFP-1, OTFP-2). After the call
-// returns, nothing more of the probe runs (C7) and no goroutine remains
-// (C11 analogue: the engine has no Close).
+// another probe on the same engine runs (OTFP-1, OTFP-2). An observer that
+// blocks (OnResult, the Logger, OnProbe) holds nothing: Detect returns at
+// once with the probe's result. After the call returns, nothing more of
+// the probe runs (C7) and no goroutine remains (C11 analogue: the engine
+// has no Close).
 func TestC01BlockingCallbackEndsAtTheContext(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -206,25 +208,26 @@ func TestC01BlockingCallbackEndsAtTheContext(t *testing.T) {
 		fpGate bool // the fingerprinter is the blocking code
 		want   []error
 		result bool // the result OnResult was given stands
+		// observed: the blocking code is an observation, which no probe
+		// waits for.
+		observed bool
 	}{
 		{name: "Observer.OnStart", config: func(g *gate, _ *gatedFP) EngineConfig {
 			return EngineConfig{Observer: &blockingObserver{p: ProtocolModbus, start: g}}
 		}, want: []error{ErrAbandoned, context.Canceled}},
 		{name: "Observer.OnResult", config: func(g *gate, _ *gatedFP) EngineConfig {
-			// With OnProbe, the probe's own report after OnResult returns
-			// is skipped: the abandon reported it.
 			return EngineConfig{Observer: &blockingObserver{p: ProtocolModbus, result: g}, OnProbe: (&facts{}).on}
-		}, result: true},
+		}, result: true, observed: true},
 		{name: "Logger", config: func(g *gate, _ *gatedFP) EngineConfig {
 			return EngineConfig{Logger: blockingLogger{Logger: NopLogger(), g: g, first: new(atomic.Bool)}}
-		}, result: true},
+		}, result: true, observed: true},
 		{name: "OnProbe", config: func(g *gate, _ *gatedFP) EngineConfig {
 			return EngineConfig{OnProbe: func(f ProbeFact) {
 				if f.Stage == ProbeStarted && f.Protocol == ProtocolModbus {
 					g.block()
 				}
 			}}
-		}, want: []error{ErrAbandoned, context.Canceled}},
+		}, result: true, observed: true},
 		{name: "Authorize", config: func(g *gate, _ *gatedFP) EngineConfig {
 			return EngineConfig{Authorize: func(_ context.Context, p Probe) error {
 				if p.Protocol == ProtocolModbus {
@@ -255,6 +258,17 @@ func TestC01BlockingCallbackEndsAtTheContext(t *testing.T) {
 			// Unrelated progress: another probe of the same engine.
 			if r := recvResult(t, detectAsync(e, context.Background(), ProtocolS7), "the other probe"); !r.Matched {
 				t.Fatalf("the other probe: %+v", r)
+			}
+			if tc.observed {
+				// Detect did not wait for the observer.
+				if r := recvResult(t, blocked, "Detect with a blocked observer"); !r.Matched || r.Error != nil {
+					t.Errorf("result %+v (%v), want the probe's match", r, r.Error)
+				}
+				g.open()
+				flush(t, e)
+				waitAbandoned(t, e)
+				base.Check(t)
+				return
 			}
 			cancel()
 			r := recvResult(t, blocked, "Detect after its context ended")
@@ -337,6 +351,7 @@ func TestC05AtCapacityRefusesPromptly(t *testing.T) {
 		// being waited for, and count until delivered.
 		settleAbandoned(t, e, i+1)
 	}
+	flush(t, e)
 	waitFacts, dropped := facts.Load(), e.Stats().DroppedFacts
 	start := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -349,6 +364,7 @@ func TestC05AtCapacityRefusesPromptly(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("the refusal took %v", d)
 	}
+	flush(t, e)
 	st := e.Stats()
 	// The refusal's fact is delivered: observations have a budget of their
 	// own, which the abandoned probes do not use.
@@ -590,6 +606,7 @@ func TestC10PanickingErrorMethodInAParallelScan(t *testing.T) {
 	if n := e.Stats().RecoveredPanics; n != 1 {
 		t.Errorf("%d recovered panics, want 1", n)
 	}
+	flush(t, e)
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if len(log.got) != 1 || !strings.Contains(log.got[0], "panicked") || !strings.Contains(log.got[0], "goroutine") {
@@ -611,7 +628,7 @@ func TestC07ContextEndedBeforeTheProbe(t *testing.T) {
 	if err != nil || !errors.As(r.Error, &de) || !errors.Is(r.Error, context.Canceled) || fp.calls.Load() != 0 {
 		t.Errorf("Detect = %v, %v; %d fingerprinter calls", r.Error, err, fp.calls.Load())
 	}
-	waitAbandoned(t, e)
+	flush(t, e)
 	if sk := fs.of(ProbeSkipped); len(sk) != 1 || sk[0].Skip != SkipCancelled {
 		t.Errorf("skipped facts %+v, want one SkipCancelled", sk)
 	}
@@ -623,5 +640,16 @@ func TestStatsOfAnEngineWithoutBudget(t *testing.T) {
 	var nilEngine *Engine
 	if (nilEngine.Stats() != EngineStats{}) || ((&Engine{}).Stats() != EngineStats{}) {
 		t.Error("Stats of a nil or zero Engine is not empty")
+	}
+}
+
+// flush waits for the observations e queued: they are delivered on the
+// engine's lane, possibly after Scan or Detect returned.
+func flush(t testing.TB, e *Engine) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	if err := e.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
 	}
 }

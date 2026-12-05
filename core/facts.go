@@ -3,7 +3,6 @@
 package core
 
 import (
-	"context"
 	"net"
 	"sync/atomic"
 	"time"
@@ -27,10 +26,11 @@ const (
 	// ProbeStarted: the probe was allowed and is handed to the
 	// fingerprinter. Nothing is known to be sent yet.
 	ProbeStarted
-	// ProbeFinished: the engine settled the probe's result, after
+	// ProbeFinished: the engine settled the probe's result, queued after
 	// Observer.OnResult: the fingerprinter returned, or it was not called
-	// because OnStart did not return normally, or it or a callback ended
-	// its goroutine. Counts says what the probe's connections carried.
+	// because the audit gate (Observer.OnStart) did not allow it, or it
+	// ended its goroutine. Counts says what the probe's connections
+	// carried.
 	ProbeFinished
 	// ProbeWithdrawn: in a parallel scan, an early stop cancelled the probe
 	// while it ran; its result is not in the Report.
@@ -221,40 +221,9 @@ func (c meteredConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// fact delivers f to OnProbe, which is set, on a goroutine of its own and
-// waits for it until ctx ends or the observation's bound
-// (observationBound) passes, so that neither a panic nor runtime.Goexit in
-// it reaches the probe and a blocking OnProbe holds nothing for longer. A
-// call it stops waiting for counts in the engine's budget of abandoned
-// observations until it returns; at that budget's bound the fact is
-// dropped and counted (EngineStats.DroppedFacts), and no probe is refused.
-// It reports whether it stopped waiting because ctx ended: a probe whose
-// OnProbe outlasts only the bound goes on.
-func (e *Engine) fact(ctx context.Context, f ProbeFact) bool {
-	return e.facts(ctx, []ProbeFact{f})
-}
-
-// facts delivers fs, which are about one target, in order on one goroutine,
-// as fact does.
-func (e *Engine) facts(ctx context.Context, fs []ProbeFact) bool {
-	if len(fs) == 0 {
-		return false
-	}
-	if !e.budget.admit(catObservation) {
-		e.budget.dropped.Add(uint64(len(fs)))
-		return false
-	}
+// fact queues f for OnProbe, which is set, on the engine's observation
+// lane: it never waits for OnProbe (see EngineConfig.OnProbe).
+func (e *Engine) fact(f ProbeFact) {
 	on := e.config.OnProbe
-	j := newJob(e.budget, catObservation)
-	j.start(func() {
-		for _, f := range fs {
-			func() {
-				defer func() { _ = recover() }()
-				on(f)
-			}()
-		}
-	})
-	wctx, cancel := context.WithTimeout(ctx, e.observationBound(fs[0].Target))
-	defer cancel()
-	return j.wait(wctx) && ctx.Err() != nil
+	e.lane.add(delivery{call: func() { on(f) }, bound: e.observationBound(f.Target), fact: true})
 }

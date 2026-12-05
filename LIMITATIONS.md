@@ -82,18 +82,31 @@ What the application can decide and observe, and where that ends
   window, …) end a probe as documented there and are not reported as facts.
 - **No dry run in the CLI.** `Engine.Plan` returns what a scan would
   consider; `otprobe` has no flag for it yet.
-- **A Logger called by a fingerprinter is a step of the probe.** The
-  engine's own `Logger` calls only observe, but a fingerprinter logs while
-  it probes (the built-in ones through `wire.Session`): a `Logger` that
-  blocks there holds the probe until its bound (`ProbeTimeout`), and one
-  that calls `runtime.Goexit` there ends the probe with
-  `ErrCallbackExited`. A `Logger` that panics there is recovered and
-  counted, and the probe goes on.
+- **Observations arrive later, and may be dropped.** `OnProbe`,
+  `Observer.OnResult` and the `Logger` are delivered on the engine's
+  observation lane (since v0.15.0): they can arrive after `Scan` returned,
+  and an observer that is slow for long enough loses observations, which
+  are counted (`DroppedFacts`, `DroppedObservations`) and not repeated.
+  `Engine.Flush` waits for what was queued, each delivery at most its
+  bound. An audit trail that must not miss a probe belongs in
+  `Observer.OnStart`, which the probe waits for.
+- **A fingerprinter's log lines are formatted when they are logged.**
+  `Options.Logger` formats each line on the fingerprinter's goroutine
+  before it queues it, also when the application's `Logger` discards that
+  level (`NewSlogLogger` below debug): a `Logger` set at a level that
+  drops the session's byte dumps still pays for formatting them. Leave
+  `EngineConfig.Logger` nil, or `NopLogger()`, when no output is wanted.
+- **No drain of abandoned calls.** The engine has no `Close`. `Flush`
+  waits for observations; abandoned probes, decisions and observations
+  are known only through `Stats().Abandoned` until they return.
 - **`MaxAbandoned` is checked when a probe starts.** A unit is taken when a
   call is abandoned, so calls that were running when a category filled can
   still be abandoned: the count can exceed the bound by the number of
   probes running at that moment, which concurrent `Scan`s on one engine do
-  not bound.
+  not bound. The session hook of a built-in fingerprinter
+  (`Options.AfterFunc`) is admitted when the session arms it and takes its
+  unit when it runs, at the same instant as its probe: one more per open
+  session. The observations' count does not exceed its bound.
 - **`MaxConcurrency` after an early stop.** In a parallel scan, a probe the
   early stop cancelled gives its slot back when the engine stops waiting
   for it; a fingerprinter of the application's that ignores its context may

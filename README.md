@@ -200,6 +200,21 @@ or build a custom registry from `core.NewRegistry()` and your own
 connection of a scan, TCP and UDP: enforce an address allowlist there, dial
 through a proxy or bind a source address ([SECURITY.md](SECURITY.md)). The full API is in [API.md](API.md).
 
+### Which hook for what
+
+| Purpose | Hook |
+|---|---|
+| Progress, debug output, metrics | `EngineConfig.OnProbe` (`ProbeStarted`, `ProbeFinished`), `Observer.OnResult`, `EngineConfig.Logger` |
+| Record each probe before anything of it is sent (an audit gate that fails closed) | `Observer.OnStart` |
+| Decide whether a probe may be sent | `EngineConfig.Authorize` |
+
+The observers run on the engine's observation lane: no probe or scan
+waits for them, a full lane drops and counts, and they change no result
+(since v0.15.0). They can arrive after `Scan` returned; call
+`engine.Flush(ctx)` before exiting to let them through. `OnStart` and
+`Authorize` decide, so each probe waits for them, within its bound. See
+[OBSERVABILITY.md](OBSERVABILITY.md).
+
 ### Examples
 
 Runnable programs in [examples/](examples/); each starts a demo device on
@@ -212,7 +227,7 @@ endpoint when given one:
 | [identify](examples/identify/main.go) | detect one protocol and read the device identity |
 | [sweep](examples/sweep/main.go) | several ports with the OT-safe engine |
 | [custom](examples/custom/main.go) | a fingerprinter of your own, next to the built-in ones |
-| [observe](examples/observe/main.go) | progress Observer, slog logging, raw-byte tracing |
+| [observe](examples/observe/main.go) | progress from `OnProbe`, slog logging, raw-byte tracing, `Flush` |
 
 ```bash
 go run ./examples/identify
@@ -278,7 +293,7 @@ Beyond unit tests, the suite hunts for bugs in four ways:
 - [ARCHITECTURE.md](ARCHITECTURE.md) — engine, sessions and the scoring path
 - [FINGERPRINTS.md](FINGERPRINTS.md) — per-protocol probes, bytes and confidence
 - [ERRORS.md](ERRORS.md) — the error taxonomy
-- [OBSERVABILITY.md](OBSERVABILITY.md) — logging, the Observer and tracing
+- [OBSERVABILITY.md](OBSERVABILITY.md) — the hooks, the observation lane, logging and tracing
 - [INTEROPERABILITY.md](INTEROPERABILITY.md) — the reference servers and how they are pinned
 - [LIMITATIONS.md](LIMITATIONS.md) — what the probes do not cover
 - [cmd/otprobe/README.md](cmd/otprobe/README.md) — the CLI: commands, exit codes, JSON output

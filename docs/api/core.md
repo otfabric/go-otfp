@@ -26,7 +26,7 @@ Refusers: RefusedError.By.
 const DefaultMaxAbandoned = 64
 ```
 
-DefaultMaxAbandoned is the number of abandoned calls of each category an engine lets run before it refuses new probes (probes and decisions) or drops observations, when EngineConfig.MaxAbandoned is not set.
+DefaultMaxAbandoned is the number of abandoned calls of each category an engine lets run before it refuses new probes (probes, decisions and the audit gate) or drops observations, when EngineConfig.MaxAbandoned is not set.
 
 ```go
 const DefaultProbeTimeoutFactor = 10
@@ -41,6 +41,12 @@ const DefaultTimeout = 3 * time.Second
 DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 
 ```go
+const ObservationQueue = 1024
+```
+
+ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. Since v0.15.0.
+
+```go
 const RefusedByCapacity = "capacity"
 ```
 
@@ -52,7 +58,7 @@ RefusedByCapacity is a refusal of a probe because too many abandoned probes and 
 var ErrAbandoned = errors.New("the probe's context ended while application code of the probe ran, and the engine stopped waiting for it")
 ```
 
-ErrAbandoned is the cause of the error of a probe whose context ended, or whose bound (EngineConfig.ProbeTimeout) passed, while application code of the probe was running: Authorize, Observer.OnStart, a Dialer or the fingerprinter. The engine stopped waiting for it; the code may still be running, and a fingerprinter that ignores its context may still send. The error also wraps the context's error (context.DeadlineExceeded at the bound).
+ErrAbandoned is the cause of the error of a probe whose context ended, or whose bound (EngineConfig.ProbeTimeout) passed, while application code of the probe was running: Authorize, Observer.OnStart, a Dialer, the fingerprinter or a method of its error. The engine stopped waiting for it; the code may still be running, and a fingerprinter that ignores its context may still send. The error also wraps the context's error (context.DeadlineExceeded at the bound).
 
 ```go
 var ErrCallbackExited = errors.New("it called runtime.Goexit")
@@ -278,6 +284,7 @@ Dialer opens the connection of a fingerprinter to addr ("host:port") over networ
 type Engine struct {
 
 	// the abandoned calls of every scan (MaxAbandoned)
+	// the observations of every scan
 
 }
 ```
@@ -308,6 +315,14 @@ func (e *Engine) Detect(ctx context.Context, target Target, p Protocol) (Result,
 
 Detect runs one protocol's fingerprinter against target, over target.Network. It names its protocol, so Protocols, Exclude and LikelyOnly do not apply; MaxIntrusiveness and Authorize do. A fingerprinter graded above MaxIntrusiveness is not called: its result's Error is a \*RefusedError (RefusedByIntrusiveness), with a nil error from Detect.
 
+#### func (Engine) Flush
+
+```go
+func (e *Engine) Flush(ctx context.Context) error
+```
+
+Flush waits until the observations the engine queued before the call (log lines, Observer.OnResult calls and probe facts, see EngineConfig.OnProbe) have been delivered, or abandoned at their bound, or dropped, or until ctx ends, and then returns ctx's error. Each delivery is waited for at most its bound (the target's per-operation timeout), and the queue holds at most ObservationQueue observations, so Flush returns in bounded time whatever ctx. Use it before exiting, to let the observers see what the last scans did. Since v0.15.0.
+
 #### func (Engine) Plan
 
 ```go
@@ -324,7 +339,7 @@ func (e *Engine) Scan(ctx context.Context, target Target) (Report, error)
 
 Scan validates target and runs the applicable fingerprinters against it. It returns an error only when the target is invalid or no fingerprinter applies; per-protocol failures are in the results.
 
-Scan inspects each probe's error (StopOnRefused), and the methods of an error a fingerprinter returns are the application's. They run on the probe's goroutine, as the last step of the probe, which the scan waits for only until ctx ends, like the fingerprinter: a method that blocks is abandoned and counted (EngineStats.Abandoned), and the probe's result is the one it settled. A method that panics or calls runtime.Goexit leaves the probe's result as it is, and the scan goes on as if that probe did not stop it; a panic is counted (EngineStats.RecoveredPanics) and reported to the Logger with its stack, a Goexit is counted (EngineStats.ExitedErrorMethods). This holds for sequential and parallel scans.
+Scan inspects each probe's error (StopOnRefused), and the methods of an error a fingerprinter returns are the application's. They run on the probe's goroutine, as the last step of the probe that runs application code, which the scan waits for only until ctx ends or the probe's bound passes, like the fingerprinter: a method that blocks is abandoned and counted (EngineStats.Abandoned), and the probe's result is the one it settled. A method that panics or calls runtime.Goexit leaves the probe's result as it is, and the scan goes on as if that probe did not stop it; a panic is counted (EngineStats.RecoveredPanics) and queued for the Logger with its stack, a Goexit is counted (EngineStats.ExitedErrorMethods). This holds for sequential and parallel scans.
 
 #### func (Engine) Stats
 
@@ -392,11 +407,13 @@ type EngineConfig struct {
 	// with the target's timeout. With Parallel it is called concurrently.
 	Dialer Dialer
 
-	// Observer receives progress callbacks. Nil disables them.
+	// Observer is the audit gate before each probe (OnStart) and an
+	// observer of each result (OnResult); see Observer for which hook to
+	// use. Nil disables both.
 	Observer Observer
 
-	// Logger receives debug output. Nil is silent. It only observes (see
-	// Logger).
+	// Logger receives debug output. Nil is silent. It only observes, on
+	// the engine's observation lane (see Logger).
 	Logger Logger
 
 	// Authorize, when set, decides every probe of Scan and Detect before
@@ -407,46 +424,49 @@ type EngineConfig struct {
 
 	// OnProbe, when set, receives the facts of every probe: skipped,
 	// refused, started, finished and withdrawn (ProbeFact), keyed by the
-	// scan and the attempt. It is called on a goroutine of its own for each
-	// fact, and the engine waits for it until the scan's context ends or
-	// the target's per-operation timeout (Target.EffectiveTimeout) passes,
-	// whichever is first: it should return at once. A call the engine
-	// stopped waiting for keeps running and counts in
-	// EngineStats.AbandonedObservations, a budget of its own
-	// (MaxAbandoned); later facts of the scan may then overlap it. At that
-	// budget's bound facts are dropped and counted
-	// (EngineStats.DroppedFacts), and no probe is refused. Facts that follow
-	// the end of the scan's context (the cancelled probes, the finished fact
-	// of an abandoned probe) are not waited for and may arrive after Scan
-	// returns. A panic or runtime.Goexit in it is ignored. It cannot change
-	// what the engine does, with one exception: when the scan's context
-	// ends while the ProbeStarted fact is being delivered, the
-	// fingerprinter is not called, as for any probe whose context ended.
-	// Nil reports nothing and costs nothing.
+	// scan and the attempt. It is the hook for progress and debug output.
+	// Facts are delivered in the order they happen on the engine's
+	// observation lane, a goroutine of the engine's own, one at a time,
+	// and no probe, scan or dispatcher waits for them: they may arrive
+	// after Scan returned (Engine.Flush waits for them). It changes
+	// nothing the engine does. The lane holds ObservationQueue
+	// observations; past that, or while the observations' budget
+	// (MaxAbandoned) is full, a fact is dropped and counted
+	// (EngineStats.DroppedFacts), and no probe is refused. A call that has
+	// not returned after the target's per-operation timeout
+	// (Target.EffectiveTimeout) is abandoned: it keeps running and counts
+	// in EngineStats.AbandonedObservations, and later facts are delivered
+	// on a new goroutine and may overlap it. A panic or runtime.Goexit in
+	// it is counted (EngineStats.FailedObservations). Nil reports nothing
+	// and costs nothing. Since v0.15.0 (before, the probe waited for each
+	// fact).
 	OnProbe func(ProbeFact)
 
 	// MaxAbandoned bounds the application code the engine stopped waiting
 	// for and that has not returned, in two categories, each with this
-	// bound. Probes and decisions: probes abandoned while the
-	// fingerprinter, a Dialer, Authorize or Observer.OnStart ran,
-	// decisions of Authorize, and the calls of a connection's method a
-	// built-in fingerprinter's session makes when the probe's context ends
-	// (Options.AfterFunc). Observations: OnProbe calls, and probes
-	// abandoned while the Logger or Observer.OnResult ran. Each such call
-	// keeps one unit of its category until its code returns or ends its
+	// bound. Probes: probes abandoned while the fingerprinter, a Dialer,
+	// Authorize, the audit gate (Observer.OnStart) or a method of the
+	// probe's error ran, decisions of Authorize, and the calls of a
+	// connection's method a built-in fingerprinter's session makes when
+	// the probe's context ends (Options.AfterFunc). Observations:
+	// deliveries of OnProbe, Observer.OnResult and the Logger on the
+	// observation lane that outlasted their bound. Each such call keeps
+	// one unit of its category until its code returns or ends its
 	// goroutine, across scans: Go cannot stop it. While the probes'
-	// category is full, a new probe is refused at once without calling any
-	// application code (a *RefusedError by RefusedByCapacity, ErrCapacity);
-	// while the observations' category is full, facts are dropped and
-	// counted, and nothing is refused. Calls that were running when a
-	// category filled can still be abandoned, so its count can exceed the
-	// bound by as many. Zero or negative means DefaultMaxAbandoned.
-	// Engine.Stats reports the counts.
+	// category is full, a new probe is refused at once without calling
+	// any application code (a *RefusedError by RefusedByCapacity,
+	// ErrCapacity); while the observations' category is full, observations
+	// are dropped and counted, and nothing is refused. The probes' count
+	// is checked when a probe starts, and calls that were running when it
+	// filled can still be abandoned, so it can exceed the bound by as
+	// many; the observations' count cannot exceed it. Zero or negative
+	// means DefaultMaxAbandoned. Engine.Stats reports the counts.
 	MaxAbandoned int
 
 	// ProbeTimeout bounds how long the engine waits for one probe, all its
-	// steps included: Authorize, the Observer, OnProbe, the fingerprinter
-	// and the Dialer it calls, and the methods of its error. At the bound,
+	// steps included: Authorize, the audit gate (Observer.OnStart), the
+	// fingerprinter and the Dialer it calls, and the methods of its error.
+	// No probe waits for an observation. At the bound,
 	// as when the scan's context ends, the probe's context ends and the
 	// engine stops waiting for it: the probe is abandoned and counted (see
 	// MaxAbandoned), and its result wraps ErrAbandoned and
@@ -482,24 +502,30 @@ SafeEngineConfig returns a conservative configuration for production OT networks
 ```go
 type EngineStats struct {
 	// Abandoned is the number of calls the engine stopped waiting for that
-	// have not returned yet, of both categories: probes and decisions
-	// (Authorize), counted against MaxAbandoned for new probes, and the
-	// observations of AbandonedObservations. Each counts until its code
-	// returns or ends its goroutine. It also counts the calls of a
-	// connection's method that the session of a built-in fingerprinter
-	// makes when the probe's context ends (Options.AfterFunc) while they
-	// run.
+	// have not returned yet, of both categories: probes, decisions
+	// (Authorize) and the audit gate (Observer.OnStart), counted against
+	// MaxAbandoned for new probes, and the observations of
+	// AbandonedObservations. Each counts until its code returns or ends its
+	// goroutine. It also counts the calls of a connection's method that the
+	// session of a built-in fingerprinter makes when the probe's context
+	// ends (Options.AfterFunc) while they run.
 	Abandoned int
 	// AbandonedObservations is the part of Abandoned that observes and
-	// decides nothing: OnProbe, Observer.OnResult, the Logger. It has a
-	// budget of its own (MaxAbandoned): at its bound observations are
-	// dropped (DroppedFacts) and no probe is refused. Since v0.14.0.
+	// decides nothing: deliveries of OnProbe, Observer.OnResult and the
+	// Logger that outlasted their bound. It has a budget of its own
+	// (MaxAbandoned): while it is full, observations are dropped and
+	// counted (DroppedFacts, DroppedObservations), and no probe is
+	// refused. Since v0.14.0.
 	AbandonedObservations int
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
-	// observations were at capacity.
+	// observations were at capacity: their budget (MaxAbandoned) full, or
+	// ObservationQueue observations waiting.
 	DroppedFacts uint64
+	// DroppedObservations counts the log lines and Observer.OnResult calls
+	// dropped for the same reasons. Since v0.15.0.
+	DroppedObservations uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
 	// a scan recovered (see Engine.Scan).
 	RecoveredPanics uint64
@@ -508,11 +534,16 @@ type EngineStats struct {
 	// probe's result was kept and did not stop the scan. Since v0.13.0.
 	ExitedErrorMethods uint64
 	// FailedObservations counts the calls of an observer that panicked or
-	// called runtime.Goexit: Observer.OnResult, and the Logger, whether the
-	// engine or a fingerprinter called it. The probe's result, the scan's
-	// early stop and what is sent are as without the observer. Since
-	// v0.14.0.
+	// called runtime.Goexit: OnProbe, Observer.OnResult, and the Logger,
+	// whether the engine or a fingerprinter logged. The probe's result, the
+	// scan's early stop and what is sent are as without the observer.
+	// Since v0.14.0; OnProbe since v0.15.0.
 	FailedObservations uint64
+	// FailedGates counts the probes not sent because the audit gate,
+	// Observer.OnStart, did not allow them: it panicked, called
+	// runtime.Goexit, or had not returned when the probe's context ended
+	// or its bound passed. Since v0.15.0.
+	FailedGates uint64
 }
 ```
 
@@ -706,9 +737,9 @@ type Logger interface {
 }
 ```
 
-Logger receives debug and diagnostic output. Logging is silent by default. Methods are called synchronously on the goroutine of the probe that logs, with no lock of the engine held, and should not block; with EngineConfig.Parallel they are called from several goroutines at once.
+Logger receives debug and diagnostic output. Logging is silent by default. Methods are called on the engine's observation lane, one at a time and in order, never on a probe's goroutine, with no lock of the engine held, and should not block.
 
-A Logger only observes, since v0.14.0: a method that panics is recovered where the engine calls it and where a fingerprinter calls the Logger of its Options, and counted (EngineStats.FailedObservations); the probe's result, the scan's early stop and what is sent are as without it. So is a method that calls runtime.Goexit where the engine calls it, about a settled result. A method still running when the probe's context ends or its bound passes is abandoned like an Observer callback (see Observer). Inside a fingerprinter, the Logger is a step of the probe: one that blocks there holds the probe until its bound, and one that calls runtime.Goexit there ends the probe (LIMITATIONS.md).
+A Logger only observes: what it does changes no result, no early stop and no probe sent, nor the probes' budget. A fingerprinter logs through the Logger of its Options, which formats the line on the fingerprinter's goroutine and queues it; the engine queues its own lines the same way. A line the lane cannot hold is dropped and counted (EngineStats.DroppedObservations). A method that panics or calls runtime.Goexit is counted (EngineStats.FailedObservations); one that has not returned after the target's per-operation timeout is abandoned and counted (EngineStats.AbandonedObservations), and the lane goes on without it. Since v0.15.0; see Engine.Flush to wait for queued lines.
 
 #### func NewSlogLogger
 
@@ -823,11 +854,11 @@ type Observer interface {
 }
 ```
 
-Observer receives scan progress callbacks, e.g. for audit logs or progress bars. Implementations must be safe for concurrent use when EngineConfig.Parallel is set, and should not block: a callback runs on the goroutine of its probe, with no lock of the engine held, and delays that probe only. It may call the engine (Scan, Detect, Plan, Stats) and cancel the scan's context; the engine has no Close. The engine waits for a callback until the probe's context ends or its bound (EngineConfig.ProbeTimeout) passes; then it stops waiting for the probe, the callback keeps running and counts in EngineStats.Abandoned, and the probe calls nothing more.
+Observer is the application's audit gate before each probe, and its observer of each probe's result. Implementations must be safe for concurrent use when EngineConfig.Parallel is set. Which hook to use: an audit trail that must record every probe before anything of it is sent uses OnStart; a decision whether a probe may be sent uses EngineConfig.Authorize; progress bars, debug output and metrics use EngineConfig.OnProbe (ProbeStarted, ProbeFinished) or OnResult, which only observe.
 
-OnStart is an audit gate, and it fails closed: when it panics, calls runtime.Goexit, or the engine stops waiting for it, the fingerprinter is not called and nothing of the probe is sent, so an audit trail that records every probe before it is sent never misses one. The probe's result is then an error: a \*DetectError of operation "observer" (which wraps ErrCallbackExited for a Goexit), or one wrapping ErrAbandoned. Such an OnStart counts against MaxAbandoned like a probe.
+OnStart is the audit gate, since v0.15.0 nothing else: it is called on the probe's goroutine before the fingerprinter, with no lock of the engine held, and the probe waits for it, because it decides. It fails closed: when it panics, calls runtime.Goexit, or has not returned when the probe's context ends or its bound (EngineConfig.ProbeTimeout) passes, the fingerprinter is not called and nothing of the probe is sent, so an audit trail that records every probe before it is sent never misses one. The probe's result is then an error: a \*DetectError of operation "observer" (which wraps ErrCallbackExited for a Goexit), or one wrapping ErrAbandoned; such probes are counted (EngineStats.FailedGates), and an OnStart still running counts against MaxAbandoned like a probe. An OnStart used for progress output is a gate all the same: use OnProbe for that.
 
-OnResult only observes, since v0.14.0: it is called once the probe's result is settled and the scan has decided whether that result ends it, so it changes neither. One that panics or calls runtime.Goexit is recovered and counted (EngineStats.FailedObservations), one that blocks is abandoned and counted in EngineStats.AbandonedObservations; the probe's result, the scan's early stop and what the scan sends are as without it. A probe that a decision refuses (Authorize, or Engine.Detect above MaxIntrusiveness) gets no OnStart; its result goes to OnResult. A probe whose fingerprinter or OnStart ended its goroutine gets no OnResult.
+OnResult only observes: it is called on the engine's observation lane with the result the scan reports, after the result is settled and the scan has decided whether it ends it, so it changes neither, nor the probes the scan sends. No probe or scan waits for it. A call the lane cannot hold is dropped and counted (EngineStats.DroppedObservations); one that panics or calls runtime.Goexit is counted (EngineStats.FailedObservations); one that has not returned after the target's per-operation timeout is abandoned and counted (EngineStats.AbandonedObservations). It may arrive after Scan returned (Engine.Flush waits for it). A probe that a decision refuses (Authorize, or Engine.Detect above MaxIntrusiveness) gets no OnStart; its result goes to OnResult. A probe whose fingerprinter or OnStart ended its goroutine gets no OnResult.
 
 ### type Options
 
@@ -1013,10 +1044,11 @@ const (
 	// ProbeStarted: the probe was allowed and is handed to the
 	// fingerprinter. Nothing is known to be sent yet.
 	ProbeStarted
-	// ProbeFinished: the engine settled the probe's result, after
+	// ProbeFinished: the engine settled the probe's result, queued after
 	// Observer.OnResult: the fingerprinter returned, or it was not called
-	// because OnStart did not return normally, or it or a callback ended
-	// its goroutine. Counts says what the probe's connections carried.
+	// because the audit gate (Observer.OnStart) did not allow it, or it
+	// ended its goroutine. Counts says what the probe's connections
+	// carried.
 	ProbeFinished
 	// ProbeWithdrawn: in a parallel scan, an early stop cancelled the probe
 	// while it ran; its result is not in the Report.

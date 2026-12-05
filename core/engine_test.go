@@ -128,6 +128,9 @@ func TestObserver(t *testing.T) {
 	fp := &fakeFP{info: Info{Protocol: ProtocolModbus, Network: TCP}, result: NoMatch(ProtocolModbus)}
 	e := NewEngine(NewRegistry().MustRegister(fp), cfg)
 	_, _ = e.Scan(context.Background(), Target{Host: "127.0.0.1", Port: 502})
+	flush(t, e)
+	mu.Lock()
+	defer mu.Unlock()
 	if starts != 1 || results != 1 {
 		t.Fatalf("observer starts=%d results=%d", starts, results)
 	}

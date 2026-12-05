@@ -43,42 +43,54 @@ it, sorts the results and picks the best.
   cancels the probes still running except refinements of the matched
   protocol, and the probes it cancelled are not reported as results.
 - **Resilience** — each `Detect` runs under a panic recovery, so one broken
-  fingerprinter becomes an error result instead of taking the scan down. The
-  `Observer` and `Logger` receive progress without affecting results; a
-  callback of theirs that does not return normally is recovered the same
-  way and becomes the error of that probe's result. Each probe runs on a
-  goroutine of the engine's own, which the scan waits for, so that
-  `runtime.Goexit` in a fingerprinter or a callback ends that probe only.
+  fingerprinter becomes an error result instead of taking the scan down.
+  Each probe runs on a goroutine of the engine's own, which the scan waits
+  for, so that `runtime.Goexit` in a fingerprinter or a callback ends that
+  probe only.
 - **Decision and facts** — `Authorize` is asked for each probe after the
   plan and before the fingerprinter is called, on a goroutine of its own;
-  `OnProbe` receives a typed fact at each stage of a probe, on a goroutine of
-  its own that the probe waits for until its context ends. With `OnProbe` set, `Options` carries a
-  meter: `Options.Dial` wraps each connection to count its octets, and
-  `wire.Session` notes the anomalies it tolerates (`Options.Note`).
+  `Observer.OnStart`, the audit gate, follows on the probe's goroutine.
+  Both decide, so the probe waits for them. With `OnProbe` set, `Options`
+  carries a meter: `Options.Dial` wraps each connection to count its
+  octets, and `wire.Session` notes the anomalies it tolerates
+  (`Options.Note`).
+- **Observation lane** (`core/lane.go`, since v0.15.0) — every
+  observation of an engine goes through one queue: the `OnProbe` facts,
+  `Observer.OnResult`, the engine's log lines and the lines a fingerprinter
+  logs through `Options.Logger` (formatted on the fingerprinter's
+  goroutine, then queued). A goroutine of the lane's own delivers them in
+  order while there are any; adding to the queue never waits. The queue
+  holds `ObservationQueue` observations; past that, or while the
+  observations' budget is full, an observation is dropped and counted. A
+  delivery that outlasts its bound (the target's per-operation timeout)
+  is abandoned and counted, and the lane goes on with a new goroutine.
+  `Engine.Flush` waits for what was queued before it. No probe, scan or
+  `MaxConcurrency` slot waits for an observation.
 
 - **Waiting for application code** — the engine runs every call of
-  application code in a job (`core/abandon.go`) and waits for it only until
-  the probe's context ends. That context carries the probe's bound
-  (`ProbeTimeout`), whatever the scan's context, so every wait is bounded;
-  a delivery to `OnProbe` is waited for at most one per-operation timeout.
-  After that the engine abandons the call: the scan goes on or returns,
-  the probe's result is an `ErrAbandoned` error (a refusal for a pending
-  decision) unless it was settled, and the abandoned goroutine reports
-  nothing more. A budget per `Engine`, which outlives every scan, counts
-  the abandoned calls until they return, in two categories: probes and
-  decisions, at whose bound (`MaxAbandoned`) new probes are refused before
-  any application code runs; and observations, at whose bound facts are
-  dropped. The registry calls each fingerprinter's `Info` once, at
-  `Register`, with no lock held, and the engine goes by what it returned:
-  neither the goroutine of `Scan` nor the goroutine a parallel scan starts
-  for a probe calls application code. A probe runs in phases on its
-  goroutine: the decisions, `OnStart` and the fingerprinter up to the
-  settled result; whether that result stops the scan (`stopAfter`, which
-  calls the methods of its error); the `Logger` and `OnResult`; the
-  `ProbeFinished` fact. A `runtime.Goexit` ends the phase it happens in,
-  and the probe resumes at the next one from a deferred call, so an
-  observer or an error method that ends its goroutine changes neither the
-  result nor the decision. No lock is held while application code runs.
+  application code that decides or probes in a job (`core/abandon.go`)
+  and waits for it only until the probe's context ends. That context
+  carries the probe's bound (`ProbeTimeout`), whatever the scan's
+  context, so every wait is bounded. After that the engine abandons the
+  call: the scan goes on or returns, the probe's result is an
+  `ErrAbandoned` error (a refusal for a pending decision) unless it was
+  settled, and the abandoned goroutine reports nothing more. A budget per
+  `Engine`, which outlives every scan, counts the abandoned calls until
+  they return, in two categories: probes and decisions, at whose bound
+  (`MaxAbandoned`) new probes are refused before any application code
+  runs; and observations, abandoned by the lane, at whose bound
+  observations are dropped. The registry calls each fingerprinter's
+  `Info` once, at `Register`, with no lock held, and the engine goes by
+  what it returned: neither the goroutine of `Scan` nor the goroutine a
+  parallel scan starts for a probe calls application code. A probe runs
+  in phases on its goroutine: the decisions, `OnStart` and the
+  fingerprinter up to the settled result; whether that result stops the
+  scan (`stopAfter`, which calls the methods of its error); and the
+  report, which only queues the log line, `OnResult` and the
+  `ProbeFinished` fact on the lane. A `runtime.Goexit` ends the phase it
+  happens in, and the probe resumes at the next one from a deferred call,
+  so an error method that ends its goroutine changes neither the result
+  nor the decision. No lock is held while application code runs.
 
 `best()` chooses the matched result with the highest confidence; among equal
 confidences a refining protocol beats the one it refines.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,20 +18,18 @@ import (
 )
 
 // failingNth is a Logger whose Debugf does not return normally on the n-th
-// line of each protocol (the first argument of every session line is the
-// protocol's slug).
+// line of each protocol (every session line starts with the protocol's
+// slug after "otfp: "; since v0.15.0 a fingerprinter's line arrives
+// formatted).
 type failingNth struct {
 	core.Logger
 	n     int
 	mu    sync.Mutex
-	count map[any]int
+	count map[string]int
 }
 
 func (l *failingNth) Debugf(format string, args ...any) {
-	var key any
-	if len(args) > 0 {
-		key = args[0]
-	}
+	key, _, _ := strings.Cut(strings.TrimPrefix(fmt.Sprintf(format, args...), "otfp: "), " ")
 	l.mu.Lock()
 	l.count[key]++
 	c := l.count[key]
@@ -86,9 +85,10 @@ func (t *closeTracker) open() int {
 }
 
 // A Logger that does not return normally, on the first line of a probe or
-// on a later one, ends that probe with an error, and every connection the
-// probe opened is closed when Scan returns: no fingerprinter leaves one
-// open, whichever exchange the Logger failed on.
+// on a later one, changes no probe (it only observes, on the engine's
+// observation lane), and every connection the probe opened is closed when
+// Scan returns: no fingerprinter leaves one open, whichever line the
+// Logger failed on.
 func TestLoggerFailureClosesEveryConnection(t *testing.T) {
 	targets := map[string]core.Target{
 		"mqtt": testsrv.Raw(t, mqttBroker),
@@ -103,7 +103,7 @@ func TestLoggerFailureClosesEveryConnection(t *testing.T) {
 		target.Timeout = 150 * time.Millisecond
 		for _, n := range []int{1, 2, 3, 5} {
 			tr := &closeTracker{closed: map[*trackedConn]bool{}}
-			log := &failingNth{Logger: core.NopLogger(), n: n, count: map[any]int{}}
+			log := &failingNth{Logger: core.NopLogger(), n: n, count: map[string]int{}}
 			engine := otfp.NewEngine(core.EngineConfig{
 				Mode: core.ModeIdentify, MaxIntrusiveness: core.ReadOnly,
 				Parallel: true, Dialer: tr.dial, Logger: log,
@@ -113,6 +113,12 @@ func TestLoggerFailureClosesEveryConnection(t *testing.T) {
 			}
 			if open := tr.open(); open > 0 {
 				t.Errorf("%s, Logger failing on line %d: %d of %d connections left open", name, n, open, tr.opened)
+			}
+			if err := engine.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if st := engine.Stats(); n == 1 && st.FailedObservations == 0 {
+				t.Errorf("%s, Logger failing on line %d: no failure counted, stats %+v", name, n, st)
 			}
 		}
 	}

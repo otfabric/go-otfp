@@ -1,11 +1,53 @@
 # Observability
 
-go-otfp is silent by default. Four hooks expose what a scan is doing. They
-take no part in detection: the `Logger`, `Observer.OnResult` and `OnProbe`
-change no result, no early stop and nothing a scan sends, whether they
-return, fail or block (since v0.14.0). `Observer.OnStart` is the exception
-on purpose: it is an audit gate, and a probe it does not let through is not
-sent.
+go-otfp is silent by default. Five hooks expose what a scan is doing, and
+each has one purpose:
+
+| Purpose | Hook | Waited for |
+|---|---|---|
+| Progress bars, debug output, metrics, an audit trail of what happened | `EngineConfig.OnProbe` (`ProbeStarted`, `ProbeFinished`, …) | no: the observation lane |
+| Each probe's result as the scan reports it | `Observer.OnResult` | no: the observation lane |
+| Diagnostic lines | `EngineConfig.Logger` | no: the observation lane |
+| An audit trail that must record each probe before anything of it is sent | `Observer.OnStart`, the audit gate | yes: it decides |
+| Whether a probe may be sent at all | `EngineConfig.Authorize` | yes: it decides (SECURITY.md) |
+
+The observers (`OnProbe`, `OnResult`, the `Logger`) take no part in
+detection: they change no result, no early stop, no probe a scan sends and
+no other target's probes, whether they return, fail or block (since
+v0.15.0; v0.14.0 claimed it, see RELEASE.md). `Observer.OnStart` is the
+exception on purpose: it is a gate, and a probe it does not let through is
+not sent. An `OnStart` used for progress output is a gate all the same:
+use `OnProbe` for that.
+
+## The observation lane
+
+Each `Engine` delivers its observations (`OnProbe` facts, `OnResult` calls,
+log lines, those a fingerprinter logs included) on a lane of its own
+(since v0.15.0): a queue, in the order the observations happened, and one
+goroutine that delivers them one at a time while there are any. No probe,
+scan or `MaxConcurrency` slot waits for it, so observations can arrive
+after `Scan` or `Detect` returned. `Engine.Flush(ctx)` waits until the
+observations queued before it were delivered, abandoned or dropped; call
+it before exiting, as `examples/observe` does. Do not
+call it from an observation: it would wait for that observation's own
+bound.
+
+- **Bounded.** The lane holds `core.ObservationQueue` (1024)
+  observations. Past that an observation is dropped and counted.
+- **Each delivery has a bound**: the target's per-operation timeout
+  (`Target.EffectiveTimeout`), and no longer than the probe's bound
+  (`ProbeTimeout`). A delivery still running then is abandoned: it keeps
+  running and counts in `AbandonedObservations` until it returns, and the
+  lane goes on with a new goroutine, so later deliveries can overlap it.
+  While `MaxAbandoned` observations are abandoned, no new goroutine starts:
+  the waiting observations and the new ones are dropped and counted until
+  one returns.
+- **Failures are counted.** A delivery that panics is recovered, one that
+  calls `runtime.Goexit` ends only the lane's goroutine; both count in
+  `FailedObservations`, and the lane goes on.
+- **Dropped, not waited for.** A fact dropped counts in `DroppedFacts`, a
+  log line or an `OnResult` call in `DroppedObservations`. Nothing is
+  refused for an observation, and no observation uses the probes' budget.
 
 ## Logger
 
@@ -13,104 +55,109 @@ sent.
 Set `EngineConfig.Logger` (or `Options.Logger` for a lone fingerprinter).
 `NopLogger()` discards everything; `NewSlogLogger(handler)` adapts a
 `log/slog` handler and only formats messages the handler is enabled for. At
-debug level the engine logs each probe and its result, and sessions log the
+debug level the engine logs each probe's result, and sessions log the
 bytes they send and receive. Of the datagrams a UDP round trip discards, the
-first four are logged with their bytes and the rest as one count. A `Logger`
-is called synchronously, from several goroutines with `Parallel`. It only
-observes: a method that panics is recovered and counted
-(`Stats().FailedObservations`), and the probe goes on with its result as
-without it; so does one that calls `runtime.Goexit` where the engine logs a
-result. Inside a fingerprinter the `Logger` is a step of the probe: one
-that blocks there holds the probe until its bound, and one that calls
-`runtime.Goexit` there ends the probe (LIMITATIONS.md).
+first four are logged with their bytes and the rest as one count.
+
+The engine's `Logger` is called on the observation lane, one call at a
+time. A fingerprinter run by the engine logs through `Options.Logger`,
+which formats the line on the fingerprinter's goroutine (so a buffer it
+logs can be reused at once) and queues it: the application's `Logger`
+receives such a line as `Debugf("%s", line)` (since v0.15.0). The engine's
+own result line keeps its format and arguments. A fingerprinter called
+without the engine (`fp.Detect` with `Options.Logger` set) calls that
+`Logger` directly, on its own goroutine.
 
 ```go
 cfg := core.DefaultEngineConfig()
 cfg.Logger = core.NewSlogLogger(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 ```
 
-The `otprobe --debug` flag wires this to stderr and adds a progress observer.
+The `otprobe --debug` flag wires this to stderr and adds progress lines.
 
 ## Observer
 
-`core.Observer` is a scan-progress and audit hook, not a request-latency
-metric: `OnStart(protocol, target)` fires before each fingerprinter and
-`OnResult(result)` after. Implementations must be non-blocking, and
-concurrency-safe when `Parallel` is set. Use it for progress bars, audit
-trails or counters.
+`core.Observer` has two methods with different purposes.
 
-A callback runs on the goroutine of its probe, with no lock of the engine
-held: it may call the engine (`Config`, `Detect`), and it may cancel the
-scan's context to end the scan. A slow callback delays its own probe only.
-Each probe runs on a goroutine of the engine's own (since v0.11.0), so a
-callback, a `Dialer` or a fingerprinter that calls `runtime.Goexit` (a test
-helper's `t.FailNow`) ends no other goroutine.
-
-- **`OnStart` is an audit gate, and it fails closed.** When it panics,
-  calls `runtime.Goexit`, or outlasts the probe's context or bound, the
-  fingerprinter is not run and nothing of the probe is sent, so an audit
-  trail that records every probe before it is sent never misses one. The
-  probe's result is a `*core.DetectError` of operation `observer` (wrapping
+- **`OnStart(protocol, target)` is the audit gate** (since v0.15.0 only
+  that). It is called on the probe's goroutine before the fingerprinter,
+  and the probe waits for it, because it decides. It fails closed: when it
+  panics, calls `runtime.Goexit`, or has not returned when the probe's
+  context ends or its bound passes, the fingerprinter is not run and
+  nothing of the probe is sent, so an audit trail that records every probe
+  before it is sent never misses one. The probe's result is a
+  `*core.DetectError` of operation `observer` (wrapping
   `core.ErrCallbackExited` for a Goexit, `core.ErrAbandoned` when it was
-  abandoned); `OnResult` is not called for it.
-- **`OnResult` only observes** (since v0.14.0). It is called once the
-  probe's result is settled and the scan has decided whether that result
-  stops it. One that panics or calls `runtime.Goexit` is recovered and
-  counted (`FailedObservations`); one that blocks is abandoned at the
-  probe's context or bound and counted (`AbandonedObservations`). Either way
-  the probe's result, the early stop, `Report.Best` and what the scan sends
-  are as without it. Before v0.14.0 a failing `OnResult` replaced the
-  probe's result with a `*core.DetectError` of operation `observer`.
+  abandoned), the probe is counted (`FailedGates`), and an `OnStart` still
+  running counts against `MaxAbandoned` like a probe. `OnResult` is not
+  called after a Goexit in it.
+- **`OnResult(result)` only observes.** It is queued once the probe's
+  result is settled and the scan has decided whether that result stops
+  it, and called on the observation lane. It changes neither, nor the
+  probes the scan sends. Before v0.14.0 a failing `OnResult` replaced the
+  probe's result with a `*core.DetectError` of operation `observer`; in
+  v0.14.0 one that blocked still held its probe and the scan.
+
+Implementations must be safe for concurrent use: `OnStart` is called from
+several probes at once with `Parallel`, and `OnResult` may overlap an
+abandoned call. A callback runs with no lock of the engine held: it may
+call the engine (`Config`, `Detect`), and it may cancel the scan's
+context to end the scan. Since `OnResult` is not waited for, a
+cancellation from it ends the scan at the next point the scan checks its
+context, not necessarily before the next probe. Each probe runs on a
+goroutine of the engine's own (since v0.11.0), so a callback, a `Dialer`
+or a fingerprinter that calls `runtime.Goexit` (a test helper's
+`t.FailNow`) ends no other goroutine.
 
 A probe a decision refuses gets no `OnStart`; its result goes to
 `OnResult`.
 
-## Waiting for hooks, and what is abandoned
+## Waiting for application code, and what is abandoned
 
-Since v0.12.0 the engine waits for a hook (`Observer`, `Logger`, `OnProbe`,
-`Authorize`, a `Dialer`, a fingerprinter) only until the probe's context
-ends, and since v0.14.0 at most the probe's bound (`EngineConfig.ProbeTimeout`,
-by default ten times the target's per-operation timeout), whatever the
-scan's context; a delivery to `OnProbe` at most one per-operation timeout.
-A hook still running then is abandoned: `Scan` and `Detect` return, the
-probe's result wraps `core.ErrAbandoned` and the context's error unless it
-was already settled, and nothing the hook returns later is reported. The
-hook keeps running; the engine counts it until it returns, in one of two
-categories, each bounded by `MaxAbandoned` (default 64): probes and
-decisions, and observations. `Engine.Stats()` reports:
+The engine waits for the application code of a probe (`Authorize`,
+`OnStart`, a `Dialer`, a fingerprinter, the methods of its error) only
+until the probe's context ends (since v0.12.0), and at most the probe's
+bound (`EngineConfig.ProbeTimeout`, by default ten times the target's
+per-operation timeout) whatever the scan's context (since v0.14.0). It
+waits for no observation (since v0.15.0). A call still running then is
+abandoned: `Scan` and `Detect` return, the probe's result wraps
+`core.ErrAbandoned` and the context's error unless it was already settled,
+and nothing the call returns later is reported. The call keeps running;
+the engine counts it until it returns, in one of two categories, each
+bounded by `MaxAbandoned` (default 64): probes and decisions, and
+observations. `Engine.Stats()` reports:
 
 | Field | Meaning |
 |---|---|
 | `Abandoned` | calls the engine stopped waiting for that have not returned, both categories; also the calls of a `Dialer` connection's method that a built-in fingerprinter's session makes when the probe's context ends (`Options.AfterFunc`, v0.14.0), while they run |
-| `AbandonedObservations` | the part of `Abandoned` that only observes: `OnProbe`, `Observer.OnResult`, the `Logger` (v0.14.0) |
-| `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Abandoned observations never refuse a probe (v0.14.0) |
-| `DroppedFacts` | `ProbeFact`s not given to `OnProbe` because the observations were at capacity |
-| `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack |
+| `AbandonedObservations` | the part of `Abandoned` that only observes: deliveries of `OnProbe`, `Observer.OnResult` and the `Logger` that outlasted their bound (v0.14.0) |
+| `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Observations never refuse a probe |
+| `DroppedFacts` | `ProbeFact`s not given to `OnProbe`: the lane was full, or the observations' budget |
+| `DroppedObservations` | log lines and `Observer.OnResult` calls dropped for the same reasons (v0.15.0) |
+| `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack, on the lane |
 | `ExitedErrorMethods` | methods of a probe's error that called `runtime.Goexit` while a scan inspected them (v0.13.0); the probe's result is kept |
-| `FailedObservations` | calls of `Observer.OnResult` or the `Logger` that panicked or called `runtime.Goexit` (v0.14.0); the probe's result is kept |
-
-Facts that follow the end of a scan's context (the abandoned probe's
-`ProbeFinished`, the `SkipCancelled` skips) are delivered without being
-waited for, so they can reach `OnProbe` after `Scan` returned.
+| `FailedObservations` | deliveries of `OnProbe`, `Observer.OnResult` or the `Logger` that panicked or called `runtime.Goexit` (v0.14.0; `OnProbe` since v0.15.0); the probe's result is kept |
+| `FailedGates` | probes not sent because `Observer.OnStart` panicked, called `runtime.Goexit` or had not returned at the probe's context or bound (v0.15.0) |
 
 ## Probe facts
 
 `EngineConfig.OnProbe func(core.ProbeFact)` receives the facts of every
-probe of `Scan` and `Detect` as typed values (since v0.11.0): what an audit
-trail or a monitor needs without parsing log lines. It is the place to
-record what a scan was allowed to send, what it refused and why.
+probe of `Scan` and `Detect` as typed values (since v0.11.0): what a
+progress display, a monitor or an audit trail of what happened needs
+without parsing log lines. It is the place to record what a scan was
+allowed to send, what it refused and why.
 
 | `Stage` | When | Fields | What it does not say |
 |---|---|---|---|
 | `ProbeSkipped` | a fingerprinter of the target's network the scan does not run | `Skip`: `SkipNotSelected` (Protocols, Exclude), `SkipIntrusiveness`, `SkipNotLikely`, `SkipEarlyStop`, `SkipPortRefused`, `SkipCancelled` | nothing was asked or sent |
 | `ProbeRefused` | a decision refused the probe (`Authorize`, or `Detect` above `MaxIntrusiveness`) | `Err`: the `*core.RefusedError` | nothing was sent |
-| `ProbeStarted` | the probe was allowed and is handed to the fingerprinter | — | that anything was sent |
-| `ProbeFinished` | the engine settled the result, after `Observer.OnResult` | `Err` (the result's error), `Matched`, `Confidence`, `Duration`, `Counts` | that the device received or acted on anything |
+| `ProbeStarted` | the gate let the probe through and it is handed to the fingerprinter | — | that anything was sent |
+| `ProbeFinished` | the engine settled the result; queued after `Observer.OnResult` | `Err` (the result's error), `Matched`, `Confidence`, `Duration`, `Counts` | that the device received or acted on anything |
 | `ProbeWithdrawn` | after `ProbeFinished` in a parallel scan, when an early stop cancelled the probe: its result is not in the `Report` | — | — |
 
 A probe's facts are `ProbeSkipped`, or `ProbeRefused`, or `ProbeStarted`
-and `ProbeFinished` (`ProbeFinished` alone when `OnStart` did not return
-normally); `ProbeWithdrawn` may follow.
+and `ProbeFinished` (`ProbeFinished` alone when `OnStart` did not let the
+probe through); `ProbeWithdrawn` may follow.
 
 - **Keys.** `Scan` identifies one `Scan` or `Detect` call: the same in every
   fact and in every `core.Probe` that `Authorize` sees for it.
@@ -130,28 +177,23 @@ normally); `ProbeWithdrawn` may follow.
   `TraceLimit` (exchanges left out of a full trace). A response that is not
   the protocol is the result itself (no match, `InvalidResponseError`). A
   fingerprinter of your own notes anomalies with `Options.Note`.
-- **Delivery.** Synchronous: each fact on a goroutine of its own, which the
-  probe waits for until its context ends or one per-operation timeout
-  passes; with `Parallel` from several probes at once. It must not block.
-  The engine owns no queue. A call it stopped waiting for counts in the
-  observations' budget (`AbandonedObservations`); at that budget's bound
-  facts are dropped and counted (`DroppedFacts`), and no probe is refused.
+- **Delivery.** On the observation lane, in order, one at a time; no probe
+  waits for it (since v0.15.0; before, each probe waited for its facts up
+  to one per-operation timeout). Facts may arrive after `Scan` returned;
+  `Engine.Flush` waits for them.
 - **It cannot change an outcome.** A fact is a copy; `Target.TLS` and `Err`
-  are shared. A panic or `runtime.Goexit` in `OnProbe` is ignored, and one
-  that blocks is abandoned: the probe goes on as it would without it. Only
-  the end of the probe's context while `ProbeStarted` is delivered stops
-  the probe before its fingerprinter, as the end of the context does
-  anyway.
+  are shared. One that panics, calls `runtime.Goexit` or blocks changes no
+  result, no early stop, no probe sent and no other target's probes; it is
+  counted. Before v0.15.0 the end of the probe's context while
+  `ProbeStarted` was delivered stopped the probe, and a delivery that
+  blocked under a deadline cost later probes their time.
 - **Cost.** Unset, `OnProbe` costs nothing: the engine's own path makes the
   allocations it makes without it (`TestUnsetPathAllocationBudget`: 8 for a
   `Detect`, 14 for a `Scan` of one probe with go1.27.4 and go1.26.11;
   v0.10.0 made 2 and 10, v0.11.0 to v0.13.1 4 and 12: the goroutine each
   probe runs on, and since v0.14.0 the probe's bound). Set, it
   counts each connection's octets with one atomic addition per read or
-  write.
-
-`Observer` stays for progress and audit lines; `OnProbe` adds the stages
-`Observer` does not see (skipped, refused, withdrawn) and the counts.
+  write, and each fact is one queued delivery.
 
 ## Tracing
 

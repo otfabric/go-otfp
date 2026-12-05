@@ -6,23 +6,24 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // Logger receives debug and diagnostic output. Logging is silent by
-// default. Methods are called synchronously on the goroutine of the probe
-// that logs, with no lock of the engine held, and should not block; with
-// EngineConfig.Parallel they are called from several goroutines at once.
+// default. Methods are called on the engine's observation lane, one at a
+// time and in order, never on a probe's goroutine, with no lock of the
+// engine held, and should not block.
 //
-// A Logger only observes, since v0.14.0: a method that panics is recovered
-// where the engine calls it and where a fingerprinter calls the Logger of
-// its Options, and counted (EngineStats.FailedObservations); the probe's
-// result, the scan's early stop and what is sent are as without it. So is a
-// method that calls runtime.Goexit where the engine calls it, about a
-// settled result. A method still running when the probe's context ends or
-// its bound passes is abandoned like an Observer callback (see Observer).
-// Inside a fingerprinter, the Logger is a step of the probe: one that
-// blocks there holds the probe until its bound, and one that calls
-// runtime.Goexit there ends the probe (LIMITATIONS.md).
+// A Logger only observes: what it does changes no result, no early stop
+// and no probe sent, nor the probes' budget. A fingerprinter logs through
+// the Logger of its Options, which formats the line on the fingerprinter's
+// goroutine and queues it; the engine queues its own lines the same way.
+// A line the lane cannot hold is dropped and counted
+// (EngineStats.DroppedObservations). A method that panics or calls
+// runtime.Goexit is counted (EngineStats.FailedObservations); one that
+// has not returned after the target's per-operation timeout is abandoned
+// and counted (EngineStats.AbandonedObservations), and the lane goes on
+// without it. Since v0.15.0; see Engine.Flush to wait for queued lines.
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)
@@ -66,27 +67,23 @@ func (s slogLogger) Warnf(f string, a ...any)  { s.logf(slog.LevelWarn, f, a) }
 func (s slogLogger) Errorf(f string, a ...any) { s.logf(slog.LevelError, f, a) }
 
 // observedLogger is the Logger the engine gives fingerprinters
-// (Options.Logger): a method that panics is recovered and counted, so that
-// a failing Logger changes no outcome. One that calls runtime.Goexit is
-// counted and ends the probe's goroutine (see Logger).
+// (Options.Logger): it formats each line on the caller's goroutine, so
+// that the arguments, which may be buffers the caller reuses, are read
+// before the call returns, and queues it on the engine's observation lane.
+// It never waits for the application's Logger.
 type observedLogger struct {
-	l Logger
-	b *budget
+	l     Logger
+	lane  *lane
+	bound time.Duration
 }
 
-func (o observedLogger) call(f func()) {
-	returned := false
-	defer func() {
-		if !returned {
-			_ = recover()
-			o.b.failed.Add(1)
-		}
-	}()
-	f()
-	returned = true
+func (o observedLogger) queue(m func(Logger, string, ...any), f string, a []any) {
+	line := fmt.Sprintf(f, a...)
+	l := o.l
+	o.lane.add(delivery{call: func() { m(l, "%s", line) }, bound: o.bound})
 }
 
-func (o observedLogger) Debugf(f string, a ...any) { o.call(func() { o.l.Debugf(f, a...) }) }
-func (o observedLogger) Infof(f string, a ...any)  { o.call(func() { o.l.Infof(f, a...) }) }
-func (o observedLogger) Warnf(f string, a ...any)  { o.call(func() { o.l.Warnf(f, a...) }) }
-func (o observedLogger) Errorf(f string, a ...any) { o.call(func() { o.l.Errorf(f, a...) }) }
+func (o observedLogger) Debugf(f string, a ...any) { o.queue(Logger.Debugf, f, a) }
+func (o observedLogger) Infof(f string, a ...any)  { o.queue(Logger.Infof, f, a) }
+func (o observedLogger) Warnf(f string, a ...any)  { o.queue(Logger.Warnf, f, a) }
+func (o observedLogger) Errorf(f string, a ...any) { o.queue(Logger.Errorf, f, a) }

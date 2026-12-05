@@ -199,3 +199,14 @@ func (f *fakeFP) Detect(ctx context.Context, _ Target, _ Options) (Result, error
 	}
 	return f.result, f.err
 }
+
+// flush waits for the observations e queued: they are delivered on the
+// engine's lane, possibly after Scan or Detect returned.
+func flush(t testing.TB, e *Engine) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+}

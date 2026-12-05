@@ -54,5 +54,5 @@ Since v0.11.0 ([SECURITY.md](../SECURITY.md#decision-points), [OBSERVABILITY.md]
 | `EngineConfig.Authorize` | decides each probe of `Scan` and `Detect` before anything is sent; an error, a panic, `runtime.Goexit` or an allow after the context ended refuses | `core` `TestAuthorizeFailureNeverGrants`, `TestAuthorizeLateAllowRefuses`; `e2e` `TestRefuseAllSweep`, `TestAuthorizeAgainstDevices` |
 | `Engine.Plan` | the probes a scan considers, nothing sent (a dry run) | `core` `TestPlanSendsNothing` |
 | `Dialer` refusal (`core.ErrRefused`) | a destination refused is a `*RefusedError`; a late connection is closed | `core` `TestDialerRefusal`, `TestDialLateAllowRefuses`; `e2e` `TestRefusingDialerSweep` |
-| `EngineConfig.OnProbe` | typed facts per probe: skipped, refused, started, finished, withdrawn, with transport counts and anomalies | `core` `TestProbeFactsOfAScan`, `TestOnProbeCannotChangeAnOutcome`, `TestUnsetPathAllocationBudget`; `internal/wire` `TestSessionNotesAnomalies` |
+| `EngineConfig.OnProbe` | typed facts per probe: skipped, refused, started, finished, withdrawn, with transport counts and anomalies | `core` `TestProbeFactsOfAScan`, `TestOnProbeCannotChangeAnOutcome`, `TestBlockedObserverDoesNotCancelLaterProbes`, `TestUnsetPathAllocationBudget`; `internal/wire` `TestSessionNotesAnomalies` |
 | `otprobe` | uses none of them; no `--dry-run` | — |

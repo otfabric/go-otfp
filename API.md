@@ -187,11 +187,11 @@ type EngineConfig struct {
 	MaxConcurrency          int
 	MinInterval             time.Duration
 	Dialer                  Dialer        // nil: net.Dialer; passed to every fingerprinter's Options
-	Observer                Observer
-	Logger                  Logger
+	Observer                Observer        // OnStart: the audit gate; OnResult: observes (the lane)
+	Logger                  Logger          // observes (the lane)
 	Authorize               Authorizer      // v0.11.0: decides each probe before it is sent
-	OnProbe                 func(ProbeFact) // v0.11.0: typed facts of every probe
-	MaxAbandoned            int             // v0.12.0: abandoned calls of each category before new probes are refused (probes) or facts dropped (observations)
+	OnProbe                 func(ProbeFact) // v0.11.0: typed facts of every probe; v0.15.0: on the lane, not waited for
+	MaxAbandoned            int             // v0.12.0: abandoned calls of each category before new probes are refused (probes) or observations dropped (observations)
 	ProbeTimeout            time.Duration   // v0.14.0: the engine's bound of one probe; 0: DefaultProbeTimeoutFactor × Target.EffectiveTimeout(); never disabled
 }
 func DefaultEngineConfig() EngineConfig  // early stop, stop on refused, read-only
@@ -204,14 +204,18 @@ func (*Engine) Detect(ctx, Target, Protocol) (Result, error)
 func (*Engine) Plan(Target) ([]Probe, error)   // v0.11.0: the probes Scan considers; sends nothing
 func (*Engine) Config() EngineConfig
 func (*Engine) Stats() EngineStats              // v0.12.0
+func (*Engine) Flush(ctx) error                 // v0.15.0: waits for the observations queued before it
+const ObservationQueue = 1024                   // v0.15.0: observations the lane holds before it drops
 
 type EngineStats struct {                       // v0.12.0
 	Abandoned                       int    // calls stopped waiting for, still running, both categories
 	AbandonedObservations           int    // v0.14.0: of Abandoned, OnProbe, Observer.OnResult and the Logger
 	RefusedAtCapacity, DroppedFacts uint64
+	DroppedObservations             uint64 // v0.15.0: log lines and OnResult calls dropped
 	RecoveredPanics                 uint64 // error methods that panicked while a scan inspected them
 	ExitedErrorMethods              uint64 // v0.13.0: error methods that called runtime.Goexit
-	FailedObservations              uint64 // v0.14.0: OnResult and Logger calls that panicked or called runtime.Goexit
+	FailedObservations              uint64 // v0.14.0: OnResult and Logger calls that panicked or called runtime.Goexit; v0.15.0: OnProbe too
+	FailedGates                     uint64 // v0.15.0: probes not sent because Observer.OnStart failed or was abandoned
 }
 const DefaultMaxAbandoned = 64                  // v0.12.0
 const DefaultProbeTimeoutFactor = 10            // v0.14.0
@@ -241,7 +245,8 @@ scan, which waits for it: a fingerprinter or a callback that calls
 `runtime.Goexit` ends that goroutine only.
 
 The engine waits for application code of a probe (the fingerprinter, a
-`Dialer`, the `Observer`, the `Logger`, `Authorize`, `OnProbe`) only until
+`Dialer`, `Observer.OnStart`, `Authorize`, the methods of the probe's
+error) only until
 the probe's context ends (since v0.12.0) or the probe's bound passes (since
 v0.14.0): `EngineConfig.ProbeTimeout`, by default `DefaultProbeTimeoutFactor`
 times the target's per-operation timeout. The bound holds whatever the
@@ -255,27 +260,44 @@ interrupted, nothing it returns later is reported, and it counts in
 categories with a budget of `MaxAbandoned` each: probes and decisions, at
 whose bound new probes are refused at once, without calling any
 application code (`RefusedByCapacity`, `ErrCapacity`); and observations
-(`OnProbe`, `Observer.OnResult`, the `Logger`), at whose bound facts are
-dropped and counted, and nothing is refused. A delivery to `OnProbe` is
-waited for at most the target's per-operation timeout. A probe whose
-context ended before it started is not started.
+(`OnProbe`, `Observer.OnResult`, the `Logger`), which the engine does not
+wait for (since v0.15.0): the observation lane abandons one at the
+target's per-operation timeout, and at the observations' bound drops and
+counts them; nothing is refused for them. A probe whose context ended
+before it started is not started.
+
+Observations go through one lane per engine (since v0.15.0): the
+`OnProbe` facts, `Observer.OnResult`, the engine's log lines and the lines
+a fingerprinter logs through `Options.Logger`, which formats them on its
+own goroutine and queues them (the application's `Logger` receives them
+as `"%s"` and the line). A goroutine of the lane's own delivers them in
+order, one at a time; adding never waits. The lane holds
+`ObservationQueue` observations; past that, or while `MaxAbandoned`
+observations are abandoned, an observation is dropped and counted
+(`DroppedFacts`, `DroppedObservations`). A delivery that panics or calls
+`runtime.Goexit` is counted (`FailedObservations`). Observations can
+arrive after `Scan` returned: `Engine.Flush(ctx)` waits until those
+queued before it were delivered, abandoned or dropped, or until ctx ends.
 
 `Fingerprinter.Info` is called once, by `Registry.Register`; the engine and
 the registry go by what it returned and never call it again (since
-v0.14.0). `Observer.OnStart` is an audit gate that fails closed: when it
-panics, calls `runtime.Goexit` or is abandoned, the fingerprinter is not
-called. `Observer.OnResult` and the `Logger` only observe (since v0.14.0):
-they are called once the result is settled and the scan has decided whether
-it stops, and one that panics, calls `runtime.Goexit` or blocks changes
-neither; it is counted (`FailedObservations`, `AbandonedObservations`).
+v0.14.0). `Observer.OnStart` is the audit gate, and since v0.15.0 only
+that: the probe waits for it, and when it panics, calls `runtime.Goexit` or
+is abandoned, the fingerprinter is not called (`FailedGates`). For
+progress use `OnProbe`. `Observer.OnResult` and the `Logger` only observe:
+they are queued once the result is settled and the scan has decided
+whether it stops, and one that panics, calls `runtime.Goexit` or blocks
+changes no result, no early stop and no probe sent (since v0.15.0; v0.14.0
+claimed it); it is counted (`FailedObservations`,
+`AbandonedObservations`).
 
 A scan inspects each probe's error (`StopOnRefused`) on the probe's
 goroutine, sequential and parallel scans alike (v0.13.0), once the result
-is settled and before the observers (v0.14.0).
+is settled and before the observers are queued (v0.14.0).
 A method of that error that blocks is abandoned when the probe's context
 ends and counted like any other call; the probe's result is the one it had
 settled. One that panics is recovered, counted (`RecoveredPanics`) and
-reported to the `Logger` with its stack; one that calls `runtime.Goexit` is
+queued for the `Logger` with its stack; one that calls `runtime.Goexit` is
 counted (`ExitedErrorMethods`). In each case the result is kept and the
 probe does not stop the scan. `Detect` does not inspect the error.
 
@@ -331,10 +353,9 @@ waiting. A refused probe sends nothing; its result's `Error` is a
 for what a decision grants.
 
 `OnProbe` receives the facts of every probe, keyed by `Scan` and
-`DetectionID`; a panic or `runtime.Goexit` in it is ignored, and unset it
-costs nothing. It is waited for until the probe's context ends; facts that
-follow the end of the context are delivered without being waited for, and
-may arrive after `Scan` returns. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
+`DetectionID`, on the observation lane; a panic or `runtime.Goexit` in it
+is counted, and unset it costs nothing. No probe waits for it (since
+v0.15.0), so facts may arrive after `Scan` returns. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
 
 An engine keeps no state between scans and has nothing to close. The zero
 `Engine`, a nil `*Engine` and an engine over a nil registry have no
@@ -374,16 +395,17 @@ func NopLogger() Logger
 func NewSlogLogger(slog.Handler) Logger
 ```
 
-An `Observer` callback runs on the goroutine of its probe with no lock of
-the engine held: it may call the engine, and it may cancel the scan's
-context. A slow callback delays its own probe only. A callback, or a
-`Logger` method, that does not return normally (a panic, or
-`runtime.Goexit`) is recovered by the engine, in sequential and in parallel
-scans, and becomes the error of that probe's result (a `*DetectError` of
-operation `observer` or `logger`; for `runtime.Goexit` it wraps
-`ErrCallbackExited` and `OnResult` is not called); the scan goes on. A `Logger` that does not return normally also closes that probe's
-connection. When `OnStart` does not return normally the fingerprinter is not
-run.
+`OnStart` runs on the goroutine of its probe, `OnResult` and the `Logger`
+on the observation lane, with no lock of the engine held: they may call
+the engine, and they may cancel the scan's context (from `OnResult` that
+ends the scan at its next check, not necessarily before the next probe).
+A slow `OnStart` delays its own probe only; a slow observer delays only
+later observations. An `OnStart` that does not return normally ends its
+probe with a `*DetectError` of operation `observer` (for `runtime.Goexit`
+it wraps `ErrCallbackExited`, and `OnResult` is not called), and the
+fingerprinter is not run. An `OnResult` or `Logger` call that does not
+return normally is counted and changes nothing (since v0.14.0). The scan
+goes on.
 
 Typed errors: `DetectError`, `TimeoutError`, `ConnectionError`
 (`Refused()`), `RefusedError`, `InvalidResponseError`, `ProtocolNotFoundError`,

@@ -285,6 +285,10 @@ func TestObserverFailureKeepsTheOutcome(t *testing.T) {
 					if !returned {
 						t.Fatal("Scan has not returned")
 					}
+					// The observations are delivered on the engine's lane: a
+					// blocked one is abandoned at the target's timeout.
+					time.Sleep(DefaultTimeout + time.Second)
+					synctest.Wait()
 					st := e.Stats()
 					if n := b.calls.Load(); n != 0 {
 						t.Errorf("the second fingerprinter was sent %d time(s): the early stop was lost", n)
@@ -326,10 +330,10 @@ func TestAbandonedObservationsRefuseNoProbe(t *testing.T) {
 			}
 		}})
 		for range 3 {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_, _ = e.Detect(ctx, loopback, ProtocolModbus) // port 502
-			cancel()
-			// The facts that follow the context's end are not waited for.
+			_, _ = e.Detect(context.Background(), loopback, ProtocolModbus) // port 502
+			// No probe waits for its facts: the lane abandons a blocked
+			// delivery at the target's timeout.
+			time.Sleep(DefaultTimeout + time.Second)
 			synctest.Wait()
 		}
 		synctest.Wait()
@@ -504,7 +508,8 @@ func (auditGate) OnResult(Result) {}
 
 // Observer.OnStart is an audit gate that fails closed: when it panics, ends
 // its goroutine or outlasts the probe's bound, the fingerprinter is not
-// called, the probe's result is an error, and the other probes run.
+// called, the probe's result is an error, the probe is counted
+// (FailedGates), and the other probes run.
 func TestOnStartIsAnAuditGate(t *testing.T) {
 	for _, mode := range []string{"panics", "exits", "blocks"} {
 		for _, parallel := range []bool{false, true} {
@@ -538,6 +543,9 @@ func TestOnStartIsAnAuditGate(t *testing.T) {
 					}
 					if rep.Best.Protocol != ProtocolS7 {
 						t.Errorf("Best = %v, want S7", rep.Best.Protocol)
+					}
+					if st := e.Stats(); st.FailedGates != 1 {
+						t.Errorf("stats %+v: want the gated probe counted (FailedGates 1)", st)
 					}
 				})
 			})

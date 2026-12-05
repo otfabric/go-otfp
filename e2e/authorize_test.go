@@ -161,6 +161,9 @@ func TestRefuseAllSweep(t *testing.T) {
 						}
 					}
 				}
+				if err := e.Flush(context.Background()); err != nil { // facts are delivered on the engine's lane
+					t.Fatal(err)
+				}
 				if planned != len(otfp.Fingerprinters()) {
 					t.Errorf("%d probes planned over TCP and UDP; want every one of %d", planned, len(otfp.Fingerprinters()))
 				}
@@ -223,10 +226,16 @@ func TestAuthorizeAgainstDevices(t *testing.T) {
 				return nil
 			}
 			cfg.OnProbe = func(f core.ProbeFact) { mu.Lock(); fs = append(fs, f); mu.Unlock() }
-			rep, err := otfp.NewEngine(cfg).Scan(context.Background(), target)
+			e := otfp.NewEngine(cfg)
+			rep, err := e.Scan(context.Background(), target)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := e.Flush(context.Background()); err != nil { // facts are delivered on the engine's lane
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
 			refined := speaker == core.ProtocolModbus && rep.Best.Protocol == core.ProtocolSunSpec
 			if !rep.Best.Matched || (rep.Best.Protocol != speaker && !refined) {
 				t.Errorf("best %v", rep.Best)

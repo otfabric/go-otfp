@@ -10,8 +10,9 @@ import (
 )
 
 // DefaultMaxAbandoned is the number of abandoned calls of each category an
-// engine lets run before it refuses new probes (probes and decisions) or
-// drops observations, when EngineConfig.MaxAbandoned is not set.
+// engine lets run before it refuses new probes (probes, decisions and the
+// audit gate) or drops observations, when EngineConfig.MaxAbandoned is not
+// set.
 const DefaultMaxAbandoned = 64
 
 // DefaultProbeTimeoutFactor is the bound of one probe when
@@ -26,8 +27,8 @@ const RefusedByCapacity = "capacity"
 
 // ErrAbandoned is the cause of the error of a probe whose context ended, or
 // whose bound (EngineConfig.ProbeTimeout) passed, while application code of
-// the probe was running: Authorize, Observer.OnStart, a Dialer or the
-// fingerprinter. The engine stopped waiting for it; the code may still be
+// the probe was running: Authorize, Observer.OnStart, a Dialer, the
+// fingerprinter or a method of its error. The engine stopped waiting for it; the code may still be
 // running, and a fingerprinter that ignores its context may still send. The
 // error also wraps the context's error (context.DeadlineExceeded at the
 // bound).
@@ -43,24 +44,30 @@ var ErrCapacity = errors.New("too many abandoned calls of application code are s
 // application failures it contained.
 type EngineStats struct {
 	// Abandoned is the number of calls the engine stopped waiting for that
-	// have not returned yet, of both categories: probes and decisions
-	// (Authorize), counted against MaxAbandoned for new probes, and the
-	// observations of AbandonedObservations. Each counts until its code
-	// returns or ends its goroutine. It also counts the calls of a
-	// connection's method that the session of a built-in fingerprinter
-	// makes when the probe's context ends (Options.AfterFunc) while they
-	// run.
+	// have not returned yet, of both categories: probes, decisions
+	// (Authorize) and the audit gate (Observer.OnStart), counted against
+	// MaxAbandoned for new probes, and the observations of
+	// AbandonedObservations. Each counts until its code returns or ends its
+	// goroutine. It also counts the calls of a connection's method that the
+	// session of a built-in fingerprinter makes when the probe's context
+	// ends (Options.AfterFunc) while they run.
 	Abandoned int
 	// AbandonedObservations is the part of Abandoned that observes and
-	// decides nothing: OnProbe, Observer.OnResult, the Logger. It has a
-	// budget of its own (MaxAbandoned): at its bound observations are
-	// dropped (DroppedFacts) and no probe is refused. Since v0.14.0.
+	// decides nothing: deliveries of OnProbe, Observer.OnResult and the
+	// Logger that outlasted their bound. It has a budget of its own
+	// (MaxAbandoned): while it is full, observations are dropped and
+	// counted (DroppedFacts, DroppedObservations), and no probe is
+	// refused. Since v0.14.0.
 	AbandonedObservations int
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
-	// observations were at capacity.
+	// observations were at capacity: their budget (MaxAbandoned) full, or
+	// ObservationQueue observations waiting.
 	DroppedFacts uint64
+	// DroppedObservations counts the log lines and Observer.OnResult calls
+	// dropped for the same reasons. Since v0.15.0.
+	DroppedObservations uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
 	// a scan recovered (see Engine.Scan).
 	RecoveredPanics uint64
@@ -69,11 +76,16 @@ type EngineStats struct {
 	// probe's result was kept and did not stop the scan. Since v0.13.0.
 	ExitedErrorMethods uint64
 	// FailedObservations counts the calls of an observer that panicked or
-	// called runtime.Goexit: Observer.OnResult, and the Logger, whether the
-	// engine or a fingerprinter called it. The probe's result, the scan's
-	// early stop and what is sent are as without the observer. Since
-	// v0.14.0.
+	// called runtime.Goexit: OnProbe, Observer.OnResult, and the Logger,
+	// whether the engine or a fingerprinter logged. The probe's result, the
+	// scan's early stop and what is sent are as without the observer.
+	// Since v0.14.0; OnProbe since v0.15.0.
 	FailedObservations uint64
+	// FailedGates counts the probes not sent because the audit gate,
+	// Observer.OnStart, did not allow them: it panicked, called
+	// runtime.Goexit, or had not returned when the probe's context ended
+	// or its bound passed. Since v0.15.0.
+	FailedGates uint64
 }
 
 // Stats returns the engine's accounting of abandoned calls. It is safe for
@@ -87,8 +99,8 @@ func (e *Engine) Stats() EngineStats {
 	n, o := b.count[catProbe], b.count[catObservation]
 	b.mu.Unlock()
 	return EngineStats{Abandoned: n + o, AbandonedObservations: o, RefusedAtCapacity: b.refused.Load(),
-		DroppedFacts: b.dropped.Load(), RecoveredPanics: b.panics.Load(), ExitedErrorMethods: b.exited.Load(),
-		FailedObservations: b.failed.Load()}
+		DroppedFacts: b.dropped.Load(), DroppedObservations: b.droppedObs.Load(), RecoveredPanics: b.panics.Load(),
+		ExitedErrorMethods: b.exited.Load(), FailedObservations: b.failed.Load(), FailedGates: b.gates.Load()}
 }
 
 // category is what an abandoned call counts as. Observations have a budget
@@ -96,13 +108,9 @@ func (e *Engine) Stats() EngineStats {
 type category uint8
 
 const (
-	catProbe       category = iota // probes and decisions
+	catProbe       category = iota // probes, decisions and the audit gate
 	catObservation                 // OnProbe, Observer.OnResult, the Logger
 	categories
-	// catNone is library code that waits, under the same context, for
-	// application code counted in a job of its own (OnProbe): abandoning it
-	// counts nothing, and it calls no application code once abandoned.
-	catNone = categories
 )
 
 // budget counts the engine's abandoned calls, by category. It belongs to
@@ -113,7 +121,7 @@ type budget struct {
 	max   int
 	count [categories]int
 
-	refused, dropped, panics, exited, failed atomic.Uint64
+	refused, dropped, droppedObs, panics, exited, failed, gates atomic.Uint64
 }
 
 func newBudget(max int) *budget {
@@ -136,9 +144,6 @@ func (b *budget) admit(c category) bool {
 func (b *budget) recovered() { b.panics.Add(1) }
 
 func (b *budget) add(c category, n int) {
-	if c >= categories {
-		return
-	}
 	b.mu.Lock()
 	b.count[c] += n
 	b.mu.Unlock()
