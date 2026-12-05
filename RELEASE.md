@@ -3,6 +3,21 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.18.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.18.0
+
+`otprobe` is built on go-otfp v0.18.0 (was v0.17.0). The library is unchanged.
+
+The otprobe binaries attached to the v0.18.0 release were built on go-otfp v0.17.0; those of v0.18.1 are built on v0.18.0.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.18.0. For `otprobe` users nothing visible changes. `otprobe` sets no `Observer`, and `--trace` prints the traces of the results the scan returns, which are unchanged. Under `--debug`, the engine's line about each result no longer holds the result's exchanges while it waits for the handler; the text of the line is unchanged.
+
+---
+
 ## v0.18.0
 
 **Date:** 2026-12-05
