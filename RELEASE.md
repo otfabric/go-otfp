@@ -3,6 +3,25 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.17.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.17.0
+
+`otprobe` is built on go-otfp v0.17.0 (was v0.16.0). The library is unchanged.
+
+The otprobe binaries attached to the v0.17.0 release were built on go-otfp v0.16.0; those of v0.17.1 are built on v0.17.0.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.17.0. For `otprobe` users nothing visible changes: its fingerprinters are the built-in ones, and their errors do not panic. Under `--debug`, a method of a probe's error that panics with a value whose own `Error` panics no longer ends the process.
+
+### Tests
+
+- `cmd/otprobe`: `TestDebugSurvivesAPanicValueWhoseErrorPanics` (in a child process). It runs the `--debug` engine configuration with a fingerprinter whose error's `As` panics with a value whose `Error` panics. The process survives and the panic is counted. It fails on v0.17.0, with go-otfp v0.16.0 (`fatal error: panic while printing panic value`).
+
+---
+
 ## v0.17.0
 
 **Date:** 2026-12-05
