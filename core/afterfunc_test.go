@@ -254,6 +254,60 @@ func TestObservationLane(t *testing.T) {
 			}
 		})
 	})
+	t.Run("exchange bound", func(t *testing.T) {
+		// The exchanges of the delivery running and of those queued count;
+		// a delivery past the bound is dropped; one that ends or is
+		// abandoned, and those dropped when the budget is full, no longer
+		// count.
+		traced := func(l *lane) int {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return l.traced
+		}
+		synctest.Test(t, func(t *testing.T) {
+			b := newBudget(4)
+			l := newLane(b, 8)
+			l.maxTrace = 10
+			release := make(chan struct{})
+			l.add(delivery{call: func() { <-release }, bound: time.Second, trace: 4})
+			synctest.Wait() // running: its exchanges still count
+			l.add(delivery{call: func() {}, bound: time.Hour, trace: 6})
+			l.add(delivery{call: func() {}, bound: time.Hour, trace: 1}) // 11 octets: dropped
+			l.add(delivery{call: func() {}, bound: time.Hour})           // no exchanges: queued
+			l.mu.Lock()
+			queued := len(l.q)
+			l.mu.Unlock()
+			if n := traced(l); queued != 2 || n != 10 || b.droppedObs.Load() != 1 {
+				t.Errorf("queued %d holding %d octets, dropped %d; want 2, 10 and 1", queued, n, b.droppedObs.Load())
+			}
+			time.Sleep(2 * time.Second) // the first is abandoned, the others delivered
+			synctest.Wait()
+			l.mu.Lock()
+			done := l.done
+			l.mu.Unlock()
+			if n := traced(l); n != 0 || done != 3 {
+				t.Errorf("after an abandon and two deliveries: %d octets held, %d done", n, done)
+			}
+			close(release)
+			synctest.Wait()
+			if n := traced(l); n != 0 {
+				t.Errorf("after the abandoned delivery returned: %d octets held", n)
+			}
+		})
+		synctest.Test(t, func(t *testing.T) {
+			b := newBudget(1)
+			l := newLane(b, 8)
+			release := make(chan struct{})
+			l.add(delivery{call: func() { <-release }, bound: time.Second, trace: 4})
+			l.add(delivery{call: func() {}, bound: time.Hour, trace: 5})
+			time.Sleep(2 * time.Second) // abandoned with the budget full: the queue is dropped
+			synctest.Wait()
+			if n := traced(l); n != 0 || b.droppedObs.Load() != 1 {
+				t.Errorf("after the queue was dropped: %d octets held, %d dropped", n, b.droppedObs.Load())
+			}
+			close(release)
+		})
+	})
 	t.Run("Flush", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := NewEngine(NewRegistry(), EngineConfig{})
@@ -273,6 +327,51 @@ func TestObservationLane(t *testing.T) {
 				t.Error("Flush of a nil or zero Engine")
 			}
 		})
+	})
+}
+
+// A job abandoned in a step of no category (a library wait for a job that
+// counts itself) counts nothing; when it goes on into a step of a
+// category, it counts there until it ends, once.
+func TestAJobAbandonedInALibraryWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBudget(4)
+		j := newJob(b, catNone)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		next, end := make(chan struct{}), make(chan struct{})
+		entered := make(chan struct{})
+		j.start(func() {
+			<-next
+			j.mu.Lock()
+			j.enter(catProbe)
+			j.enter(catProbe) // a second step counts nothing more
+			j.mu.Unlock()
+			close(entered)
+			<-end
+		})
+		if !j.wait(ctx) {
+			t.Fatal("the job was not abandoned")
+		}
+		if n := counted(b); n != 0 {
+			t.Errorf("abandoned in a library wait: %d counted, want 0", n)
+		}
+		close(next)
+		<-entered
+		b.mu.Lock()
+		n, total := b.count[catProbe], b.total[catProbe]
+		b.mu.Unlock()
+		if n != 1 || total != 1 {
+			t.Errorf("in a step of application code: %d counted, %d in all; want 1 and 1", n, total)
+		}
+		close(end)
+		synctest.Wait()
+		b.mu.Lock()
+		n, total = b.count[catProbe], b.total[catProbe]
+		b.mu.Unlock()
+		if n != 0 || total != 1 {
+			t.Errorf("after it ended: %d counted, %d in all; want 0 and 1", n, total)
+		}
 	})
 }
 

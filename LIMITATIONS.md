@@ -87,6 +87,9 @@ What the application can decide and observe, and where that ends
   observation lane (since v0.15.0): they can arrive after `Scan` returned,
   and an observer that is slow for long enough loses observations, which
   are counted (`DroppedFacts`, `DroppedObservations`) and not repeated.
+  With `Trace`, an `OnResult` call is also dropped while the lane holds
+  32 MiB of exchanges for the results waiting for it (since v0.18.0): the
+  results `Scan` and `Detect` return keep their traces.
   `Engine.Flush` waits for what was queued, each delivery at most its
   bound. An audit trail that must not miss a probe belongs in
   `Observer.OnStart`, which the probe waits for.

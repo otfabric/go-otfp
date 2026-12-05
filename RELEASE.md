@@ -3,6 +3,47 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.18.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.17.1
+
+The observation lane now bounds the exchanges it holds in the results waiting for `Observer.OnResult`, and the engine's log line about a result no longer holds the result itself. An `Authorize` call abandoned at the probe's bound counts once in the totals. No exported identifier is added, removed or changed. `otprobe` is unchanged here and moves to this release in a release of its own.
+
+### Breaking
+
+- **`Observer.OnResult` calls past 32 MiB of exchanges are dropped.**
+  - Before: the lane held up to `ObservationQueue` (1024) results for `OnResult`, each with its exchanges (`EngineConfig.Trace`: up to 4 MiB per connection of a fingerprinter), bounded by their number only.
+  - Now: the octets of the exchanges (`Probe` and `Response` of each `Result.Exchanges` entry) of the results waiting for `OnResult`, and of the one being delivered, count against a bound of 32 MiB. A result past it is not given to `OnResult` and is counted in `EngineStats.DroppedObservations`, as past `ObservationQueue`. A delivery the lane abandons at its bound stops counting there and counts in `AbandonedObservations`, at most `MaxAbandoned` of them.
+  - Who notices: applications that set `Trace` and an `Observer` whose `OnResult` falls behind the scans by more than 32 MiB of exchanges. The results `Scan` and `Detect` return keep their traces. Without `Trace`, and with fingerprinters that return no exchanges, nothing changes.
+
+### Changed
+
+- **The engine's log line about a result holds only what it shows.** The line queued for the `Logger` keeps the fields `Result.String` reads, and none of the result's exchanges, evidence or fingerprint. The text of the line is unchanged.
+
+### Fixed
+
+- **An abandoned `Authorize` call counted twice in `AbandonedTotal`.** When `Authorize` had not returned at the probe's bound, the engine abandoned both the call and the probe's goroutine, which was only waiting for the call. In most runs both were counted: `AbandonedTotal` rose by 2 for one call, and for an instant `Abandoned` held two units of `MaxAbandoned`. The probe's goroutine now counts nothing while it waits for `Authorize`, so the call counts once. If that goroutine goes on to run application code after its abandon, it counts from then on. Before v0.17.0 the extra unit only showed in the gauge, for an instant; v0.17.0's total kept it.
+
+### Documentation
+
+- API.md, ARCHITECTURE.md, LIMITATIONS.md (observations dropped), OBSERVABILITY.md (the lane's bounds, tracing, the counters table), TESTING.md (C6, C11), and the godoc of `ObservationQueue`, `EngineConfig.Trace` and `EngineStats.DroppedObservations`.
+
+### Tests
+
+- `core/exchanges_test.go` (testing/synctest). Each test fails on v0.17.1:
+  - `TestQueuedResultsHoldBoundedExchanges`: `ObservationQueue` + `MaxAbandoned` (1088) probes, each with a 1 MiB response and `Trace` on, while `OnResult` or the engine's `Logger` line is held, the first 63 deliveries abandoned. The lane holds at most 32 MiB of exchanges plus one result per abandoned delivery, at most 4 MiB each. The results past the bound are dropped and counted, and the `Logger` line holds none of the exchanges. On v0.17.1 the lane held all 1088 results for `OnResult` and dropped none.
+  - `TestAnAbandonedAuthorizeCountsOnce`: eight `Authorize` calls abandoned at the probe's bound give `Abandoned` and `AbandonedTotal` 8, and `AbandonedTotal` 8 once they have returned. On v0.17.1, `AbandonedTotal` was 16.
+- `core`:
+  - `TestObservationLane` (exchange bound): the exchanges of the delivery running and of those queued count, a delivery past the bound is dropped, and those that end, are abandoned or are dropped stop counting.
+  - `TestAJobAbandonedInALibraryWait`: a job abandoned while it waits for another job counts nothing, and counts once from the step of application code it goes on to.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe, go-otfp v0.17.0) is unchanged here and moves to v0.18.0 in a release of its own. It sets no `Observer`: `--trace` reads the traces from the results the scan returns, which are unchanged. No other module in the organisation depends on go-otfp.
+
+---
+
 ## v0.17.1
 
 **Date:** 2026-12-05

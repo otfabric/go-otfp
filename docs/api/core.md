@@ -44,7 +44,7 @@ DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 const ObservationQueue = 1024
 ```
 
-ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. The lane also holds at most 1 MiB of log text; a line past that is dropped and counted the same way (since v0.16.0). Since v0.15.0.
+ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. The lane also holds at most 1 MiB of log text, and at most 32 MiB of the exchanges (Result.Exchanges) of the results it holds for Observer.OnResult; an observation past either is dropped and counted the same way (text since v0.16.0, exchanges since v0.18.0). Since v0.15.0.
 
 ```go
 const RefusedByCapacity = "capacity"
@@ -357,7 +357,10 @@ type EngineConfig struct {
 	Mode Mode
 
 	// Trace records raw exchanges in each Result, within the bounds of
-	// Options.Trace.
+	// Options.Trace. Observer.OnResult gets a traced result while the
+	// observation lane holds less than 32 MiB of exchanges for it; past
+	// that, the call is dropped and counted (EngineStats.DroppedObservations,
+	// since v0.18.0). The results Scan and Detect return keep their traces.
 	Trace bool
 
 	// Protocols, when non-empty, restricts the scan to these protocols.
@@ -532,7 +535,9 @@ type EngineStats struct {
 	// ObservationQueue observations waiting.
 	DroppedFacts uint64
 	// DroppedObservations counts the log lines and Observer.OnResult calls
-	// dropped for the same reasons. Since v0.15.0.
+	// dropped for the same reasons, or past the lane's bound of log text
+	// (since v0.16.0) or of exchanges (see ObservationQueue, since
+	// v0.18.0). Since v0.15.0.
 	DroppedObservations uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
 	// a scan recovered (see Engine.Scan).

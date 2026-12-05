@@ -65,7 +65,10 @@ type EngineConfig struct {
 	Mode Mode
 
 	// Trace records raw exchanges in each Result, within the bounds of
-	// Options.Trace.
+	// Options.Trace. Observer.OnResult gets a traced result while the
+	// observation lane holds less than 32 MiB of exchanges for it; past
+	// that, the call is dropped and counted (EngineStats.DroppedObservations,
+	// since v0.18.0). The results Scan and Detect return keep their traces.
 	Trace bool
 
 	// Protocols, when non-empty, restricts the scan to these protocols.
@@ -568,7 +571,8 @@ type attempt struct {
 // counts as when the scan abandons it in that step.
 func (a *attempt) step(op, name string, c category) {
 	a.job.mu.Lock()
-	a.op, a.name, a.job.cat = op, name, c
+	a.op, a.name = op, name
+	a.job.enter(c)
 	a.job.mu.Unlock()
 }
 
@@ -739,7 +743,9 @@ func (a *attempt) probe(ctx context.Context, en entry, target Target, scan strin
 		return
 	}
 	if e.config.Authorize != nil {
-		a.step("authorize", "Authorize", catProbe)
+		// The probe's goroutine only waits here, in decide, for the job
+		// that runs Authorize, which counts itself when abandoned.
+		a.step("authorize", "Authorize", catNone)
 		if err := e.decide(ctx, e.probe(info, target, scan, id)); err != nil {
 			a.refuse(target, err)
 			return
@@ -888,14 +894,19 @@ func (a *attempt) report(target Target) {
 
 // observeResult queues the Logger's line about r and Observer.OnResult,
 // for those that are set. It is a function of its own so that a probe
-// without them allocates nothing for them.
+// without them allocates nothing for them. The line keeps only what
+// Result.String shows, so it holds none of r's exchanges, evidence or
+// fingerprint; OnResult holds all of r, and its exchanges count against
+// the lane's bound of exchanges (observationTrace).
 func (e *Engine) observeResult(target Target, r Result) {
 	bound := e.observationBound(target)
 	if l := e.config.Logger; l != nil {
-		e.lane.add(delivery{call: func() { l.Debugf("otfp: %s %s: %s", target, r.Protocol.Slug(), r) }, bound: bound})
+		line := r
+		line.Evidence, line.Fingerprint, line.Exchanges = nil, nil, nil
+		e.lane.add(delivery{call: func() { l.Debugf("otfp: %s %s: %s", target, line.Protocol.Slug(), line) }, bound: bound})
 	}
 	if o := e.config.Observer; o != nil {
-		e.lane.add(delivery{call: func() { o.OnResult(r) }, bound: bound})
+		e.lane.add(delivery{call: func() { o.OnResult(r) }, bound: bound, trace: traceOctets(r.Exchanges)})
 	}
 }
 

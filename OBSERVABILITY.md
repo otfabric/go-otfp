@@ -33,8 +33,14 @@ call it from an observation: it would wait for that observation's own
 bound.
 
 - **Bounded.** The lane holds `core.ObservationQueue` (1024)
-  observations, and at most 1 MiB of log text (since v0.16.0). Past either
-  an observation is dropped and counted.
+  observations, at most 1 MiB of log text (since v0.16.0), and at most
+  32 MiB of exchanges (`Result.Exchanges`, with `Trace`) in the results it
+  holds for `Observer.OnResult`, the one being delivered included (since
+  v0.18.0). Past any of these an observation is dropped and counted. A
+  delivery the lane abandoned keeps its result until it returns, outside
+  these bounds; at most `MaxAbandoned` deliveries are abandoned. The
+  engine's log line about a result keeps only what `Result.String` shows:
+  none of the result's exchanges, evidence or fingerprint.
 - **Each delivery has a bound**: the target's per-operation timeout
   (`Target.EffectiveTimeout`), and no longer than the probe's bound
   (`ProbeTimeout`). A delivery still running then is abandoned: it keeps
@@ -145,7 +151,7 @@ observations. `Engine.Stats()` reports:
 | `AbandonedTotal`, `AbandonedObservationsTotal` | every call that ever counted in `Abandoned` and `AbandonedObservations`, the session hook's included; they only grow, so a call abandoned and returned between two polls is still seen (v0.17.0) |
 | `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Observations never refuse a probe |
 | `DroppedFacts` | `ProbeFact`s not given to `OnProbe`: the lane was full, or the observations' budget |
-| `DroppedObservations` | log lines and `Observer.OnResult` calls dropped for the same reasons (v0.15.0) |
+| `DroppedObservations` | log lines and `Observer.OnResult` calls dropped for the same reasons, or past the lane's bound of log text (v0.16.0) or of exchanges (v0.18.0) (v0.15.0) |
 | `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack, on the lane |
 | `ExitedErrorMethods` | methods of a probe's error that called `runtime.Goexit` while a scan inspected them (v0.13.0); the probe's result is kept |
 | `FailedObservations` | deliveries of `OnProbe`, `Observer.OnResult` or the `Logger` that panicked or called `runtime.Goexit` (v0.14.0; `OnProbe` since v0.15.0); the probe's result is kept |
@@ -219,6 +225,13 @@ A trace is bounded: per connection of a fingerprinter at most 256 exchanges
 and 4 MiB of probes and responses. What does not fit is counted, and the
 trace then ends with one entry without bytes whose label says how many
 exchanges and octets were left out.
+
+The results a `Scan` or `Detect` returns carry their whole trace. An
+`Observer.OnResult` gets a traced result while the observation lane holds
+less than 32 MiB of exchanges for it; past that, the call is dropped and
+counted in `DroppedObservations` (since v0.18.0). Keep `OnResult` fast, or
+read traces from the returned results, when every traced result must
+reach the observer.
 
 ## Result as a record
 
