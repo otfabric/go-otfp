@@ -16,7 +16,7 @@ jobs:
     name: Library
     uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
     with:
-      policy-version: v1.9.0
+      policy-version: v1.10.1
       docsync-version: v0.4.0
     secrets: inherit
 
@@ -27,6 +27,6 @@ jobs:
     uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
     with:
       module-dir: cmd/otprobe
-      policy-version: v1.9.0
+      policy-version: v1.10.1
       docsync-version: v0.4.0
     secrets: inherit
