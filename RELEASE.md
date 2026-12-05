@@ -3,6 +3,30 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.13.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.13.0
+
+`otprobe` is built on go-otfp v0.13.0 (was v0.11.0). The library is unchanged.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.13.0. For `otprobe` users, v0.12.0 and v0.13.0 change:
+  - **`--deadline` and interrupts.** When the scan's context ends, the engine no longer waits for a probe that is still running: the scan returns at once, and the probe's result is an error wrapping `core.ErrAbandoned` ("... had not returned: the probe's context ended ..."). Before, `otprobe` waited for the fingerprinter or its dialer to return. A probe the context ended before it started reports the context's error. The exit codes are unchanged: after `--deadline` such a probe counts as a timeout (exit `5` when nothing matched or answered, JSON `kind` `timeout`), as `docs/exitcodes.md` documents.
+  - **Error methods.** A scan inspects each probe's error (`StopOnRefused`) on the probe's goroutine, inside the engine's accounting. The errors `otprobe` sees come from go-otfp's fingerprinters, its dialer (`netdial.ReplyError`) and the standard library, whose methods neither block, panic nor call `runtime.Goexit`; results, exit codes, JSON output and `--debug` lines are otherwise unchanged.
+  - **What does not reach `otprobe`.** A scan's context ends only at `--deadline` or an interrupt, after which no probe starts, so `EngineConfig.MaxAbandoned` (64) never refuses a probe of `otprobe`. `Engine.Stats` is not reported.
+
+### Fixed
+
+- `otprobe` classified a probe ended by the scan's context as a failure of the fingerprinter: with go-otfp v0.13.0, `--deadline` would exit `10` (internal) instead of `5` (timeout). Such a result (`core.ErrAbandoned`, or a `core.DetectError` that is the context's own error) is a timeout after `--deadline`, and neither internal nor transport after an interrupt. No release of `otprobe` was affected: v0.13.0's `otprobe` is built on go-otfp v0.11.0.
+
+### Tests
+
+- `cmd/otprobe`: `TestAnAbandonedProbe` (a fingerprinter that ignores its context, the scan's deadline or cancellation ends it: exit code and JSON `kind`), `TestAProbeNotStarted` (`Engine.Detect` with an ended context; a fingerprinter's own error wrapping a deadline keeps its kind). Both fail on go-otfp v0.13.0 without the change; `TestExitCodes/deadline` failed on it too.
+
+---
+
 ## v0.13.0
 
 **Date:** 2026-12-04

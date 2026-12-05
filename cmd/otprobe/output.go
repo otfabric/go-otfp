@@ -285,6 +285,9 @@ func errorKind(err error) string {
 		return "unreachable"
 	case errors.As(err, &te):
 		return "timeout"
+	case (errors.Is(err, core.ErrAbandoned) || isContextEnd(err)) && core.IsTimeout(err):
+		// --deadline ended the probe (see resultKind).
+		return "timeout"
 	}
 	return "io"
 }
