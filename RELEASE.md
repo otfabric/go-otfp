@@ -3,6 +3,49 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.17.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.16.1
+
+`EngineStats` gains cumulative totals of abandoned calls, so a call that was abandoned and then returned between two polls of `Stats` is still seen. A panic value whose own `Error` panics no longer ends the process. The changes are additive: no exported identifier is removed or changed. `otprobe` is unchanged here and moves to this release in a release of its own.
+
+### Added
+
+- `core.EngineStats.AbandonedTotal`: every call that ever counted in `Abandoned`, in both categories, the session hook's calls (`Options.AfterFunc`) included. It only grows.
+- `core.EngineStats.AbandonedObservationsTotal`: the part of `AbandonedTotal` that counted in `AbandonedObservations`.
+
+### Fixed
+
+- **A panic value whose `Error` panics ended the process.** When a method of a probe's error panicked while a scan inspected it (`StopOnRefused`), v0.15.0 and v0.16.0 rendered the panic value for the `Logger` on the probe's goroutine, inside the recovery. A value whose own `Error` method panicked then ended the process whenever a `Logger` was set, `NopLogger()` included. The value is now rendered when the line is delivered on the observation lane, inside its containment: a second panic there is counted (`FailedObservations`), and the scan and the process go on. v0.14.1 did not have this defect.
+- **An abandoned call left no trace once it returned.** `Abandoned` and `AbandonedObservations` are gauges: they fall back when the call returns, so a poll of `Stats` after that saw nothing. See Added.
+
+### Correction to v0.15.0 and v0.16.0
+
+The documentation of v0.15.0 and v0.16.0 claimed more than the code did:
+
+- TESTING.md (C10) and the godoc of the engine's error inspection said that a method of a probe's error that panics never ends the process. That was false for a panic value whose own `Error` panics while a `Logger` is set. Since v0.17.0 it holds.
+- TESTING.md (C11) relied on the `Abandoned` gauge alone to show that abandoned execution keeps its account. It now also cites the cumulative totals.
+
+### Documentation
+
+- API.md, OBSERVABILITY.md (the counters table, containment on the lane), LIMITATIONS.md (no drain), TESTING.md (C10, C11), and the godoc of `EngineStats` and the engine's error inspection.
+
+### Tests
+
+- `core/totals_test.go` (testing/synctest, or a child process). The first two tests fail on v0.16.1:
+  - `TestAbandonedHasACumulativeTotal`: a fingerprinter, an `OnResult` and an `OnProbe` fact, each abandoned and then released, leave `Abandoned` 0 and `AbandonedTotal` 1 (`AbandonedObservationsTotal` 1 for the observations).
+  - `TestPanicValueOfAnErrorMethodIsContained`: an error method that panics with a value whose `Error` panics, without and with a `Logger`, in a child process. The process survives, and the panic is counted.
+  - `TestLaneSurvivesFailingDeliveries`: each kind of observation that panics or calls `runtime.Goexit` is counted, and the lane delivers what follows in order.
+  - `TestFlushFromAnObservationIsBounded`: `Flush` called from an observation returns at that delivery's bound.
+- `TestTheCancellationHookIsCounted` asserts the totals: the abandoned probe and the session hook.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe) is unchanged here and moves to v0.17.0 in a release of its own. No other module in the organisation depends on go-otfp.
+
+---
+
 ## v0.16.1
 
 **Date:** 2026-12-05

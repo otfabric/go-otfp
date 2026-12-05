@@ -429,8 +429,10 @@ func TestTheCancellationHookIsCounted(t *testing.T) {
 		if blocked != 1 || refused != 2 {
 			t.Errorf("%d hooks blocked, %d probes refused: want 1 counted (MaxAbandoned 1) and the next probes refused", blocked, refused)
 		}
-		if got := e.Stats(); got.Abandoned != 0 {
-			t.Errorf("after the hook returned: %+v", got)
+		// The totals keep both: the first probe, abandoned at its
+		// cancellation until its session closed, and the hook.
+		if got := e.Stats(); got.Abandoned != 0 || got.AbandonedTotal != 2 || got.AbandonedObservationsTotal != 0 {
+			t.Errorf("after the hook returned: %+v; want Abandoned 0, AbandonedTotal 2 (the probe and the hook)", got)
 		}
 	})
 }
