@@ -5,7 +5,9 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -224,6 +226,34 @@ func TestObservationLane(t *testing.T) {
 			t.Errorf("a stale watchdog abandoned %d, advanced %d", n, l.done)
 		}
 	})
+	t.Run("text bound", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := newBudget(4)
+			l := newLane(b, 8)
+			l.maxBytes = 10
+			release := make(chan struct{})
+			l.add(delivery{call: func() { <-release }, bound: time.Hour, size: 4})
+			synctest.Wait() // taken for delivery: its text no longer counts
+			l.add(delivery{call: func() {}, bound: time.Hour, size: 6})
+			l.add(delivery{call: func() {}, bound: time.Hour, size: 4})
+			l.add(delivery{call: func() {}, bound: time.Hour, size: 1}) // 11 octets: dropped
+			l.add(delivery{call: func() {}, bound: time.Hour})          // no text: queued
+			l.mu.Lock()
+			queued, held := len(l.q), l.bytes
+			l.mu.Unlock()
+			if queued != 3 || held != 10 || b.droppedObs.Load() != 1 {
+				t.Errorf("queued %d holding %d octets, dropped %d; want 3, 10 and 1", queued, held, b.droppedObs.Load())
+			}
+			close(release)
+			err := l.flush(context.Background())
+			l.mu.Lock()
+			held = l.bytes
+			l.mu.Unlock()
+			if err != nil || held != 0 {
+				t.Errorf("after delivery: %v, %d octets held", err, held)
+			}
+		})
+	})
 	t.Run("Flush", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := NewEngine(NewRegistry(), EngineConfig{})
@@ -244,4 +274,16 @@ func TestObservationLane(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestClip(t *testing.T) {
+	short := strings.Repeat("a", maxLogLine)
+	if clip(short) != short {
+		t.Error("a line of maxLogLine octets was cut")
+	}
+	long := strings.Repeat("a", maxLogLine-1) + "é" + "b" // the cut falls inside the two-octet character
+	got := clip(long)
+	if want := strings.Repeat("a", maxLogLine-1) + fmt.Sprintf(" ... (%d octets)", len(long)); got != want {
+		t.Errorf("clip = %q..., want the line cut before the character and its length", got[len(got)-30:])
+	}
 }

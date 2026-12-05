@@ -331,3 +331,25 @@ func TestCancelHookRecovers(t *testing.T) {
 	<-c.called
 	_ = s.Close()
 }
+
+// A session's debug line shows at most MaxLoggedOctets octets of a probe
+// or a response, and how many there were.
+func TestLoggedOctetsAreBounded(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		want string
+	}{
+		{0, ""},
+		{3, "00 01 02"},
+		{MaxLoggedOctets + 1, fmt.Sprintf(" ... (%d octets)", MaxLoggedOctets+1)},
+	} {
+		b := make([]byte, c.n)
+		for i := range b {
+			b[i] = byte(i)
+		}
+		got := fmt.Sprintf("%v", octets(b))
+		if !strings.HasSuffix(got, c.want) || len(got) > 3*MaxLoggedOctets+32 {
+			t.Errorf("%d octets: %q", c.n, got)
+		}
+	}
+}

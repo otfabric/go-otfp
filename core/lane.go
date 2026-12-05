@@ -11,8 +11,14 @@ import (
 // ObservationQueue is the number of observations an engine holds for
 // delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log
 // lines, results and probe facts. Past it, an observation is dropped and
-// counted. Since v0.15.0.
+// counted. The lane also holds at most 1 MiB of log text; a line past that
+// is dropped and counted the same way (since v0.16.0). Since v0.15.0.
 const ObservationQueue = 1024
+
+// observationText bounds the octets of log text an engine's lane holds:
+// the lines queued and not yet taken for delivery. Past it, a line is
+// dropped and counted, as past ObservationQueue.
+const observationText = 1 << 20
 
 // lane delivers an engine's observations to the application, in the order
 // they were queued, on a goroutine of the lane's own: no probe, scan or
@@ -26,11 +32,13 @@ const ObservationQueue = 1024
 // (EngineStats.FailedObservations). The lane has a goroutine only while it
 // has observations to deliver.
 type lane struct {
-	b   *budget
-	cap int
+	b        *budget
+	cap      int
+	maxBytes int // of log text queued (observationText)
 
 	mu     sync.Mutex // guards the fields below and every worker's
 	q      []delivery
+	bytes  int           // of log text in q
 	worker *worker       // the goroutine delivering, or nil
 	queued uint64        // observations accepted
 	done   uint64        // of those, delivered, abandoned or dropped
@@ -43,6 +51,7 @@ type delivery struct {
 	call  func()
 	bound time.Duration
 	fact  bool // a ProbeFact: dropped facts count in DroppedFacts
+	size  int  // octets of log text the delivery holds
 }
 
 // worker is one goroutine of a lane.
@@ -53,17 +62,20 @@ type worker struct {
 	abandoned bool      // the lane stopped waiting for the running delivery
 }
 
-func newLane(b *budget, capacity int) *lane { return &lane{b: b, cap: capacity} }
+func newLane(b *budget, capacity int) *lane {
+	return &lane{b: b, cap: capacity, maxBytes: observationText}
+}
 
 // add queues an observation, or drops and counts it. It never waits.
 func (l *lane) add(d delivery) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.q) >= l.cap || (l.worker == nil && !l.b.admit(catObservation)) {
+	if len(l.q) >= l.cap || l.bytes+d.size > l.maxBytes || (l.worker == nil && !l.b.admit(catObservation)) {
 		l.drop(d)
 		return
 	}
 	l.q = append(l.q, d)
+	l.bytes += d.size
 	l.queued++
 	if l.worker == nil {
 		l.start()
@@ -129,6 +141,7 @@ func (l *lane) work(w *worker) {
 		d := l.q[0]
 		l.q[0] = delivery{}
 		l.q = l.q[1:]
+		l.bytes -= d.size
 		w.busy, w.deadline = true, time.Now().Add(d.bound)
 		l.mu.Unlock()
 		if w.timer == nil {
@@ -190,7 +203,7 @@ func (l *lane) stall(w *worker) {
 		l.drop(d)
 	}
 	l.advance(uint64(len(l.q)))
-	l.q = nil
+	l.q, l.bytes = nil, 0
 }
 
 // flush waits until the observations queued before it have been

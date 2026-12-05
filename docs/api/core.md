@@ -44,7 +44,7 @@ DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 const ObservationQueue = 1024
 ```
 
-ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. Since v0.15.0.
+ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. The lane also holds at most 1 MiB of log text; a line past that is dropped and counted the same way (since v0.16.0). Since v0.15.0.
 
 ```go
 const RefusedByCapacity = "capacity"
@@ -739,7 +739,7 @@ type Logger interface {
 
 Logger receives debug and diagnostic output. Logging is silent by default. Methods are called on the engine's observation lane, one at a time and in order, never on a probe's goroutine, with no lock of the engine held, and should not block.
 
-A Logger only observes: what it does changes no result, no early stop and no probe sent, nor the probes' budget. A fingerprinter logs through the Logger of its Options, which formats the line on the fingerprinter's goroutine and queues it; the engine queues its own lines the same way. A line the lane cannot hold is dropped and counted (EngineStats.DroppedObservations). A method that panics or calls runtime.Goexit is counted (EngineStats.FailedObservations); one that has not returned after the target's per-operation timeout is abandoned and counted (EngineStats.AbandonedObservations), and the lane goes on without it. Since v0.15.0; see Engine.Flush to wait for queued lines.
+A Logger only observes: what it does changes no result, no early stop and no probe sent, nor the probes' budget. A fingerprinter logs through the Logger of its Options, which formats the line on the fingerprinter's goroutine, cut to 4096 octets, and queues it; the engine queues its own lines the same way. A line the lane cannot hold (ObservationQueue observations, or 1 MiB of queued log text) is dropped and counted (EngineStats.DroppedObservations). A method that panics or calls runtime.Goexit is counted (EngineStats.FailedObservations); one that has not returned after the target's per-operation timeout is abandoned and counted (EngineStats.AbandonedObservations), and the lane goes on without it. Since v0.15.0; see Engine.Flush to wait for queued lines.
 
 #### func NewSlogLogger
 
@@ -748,6 +748,8 @@ func NewSlogLogger(h slog.Handler) Logger
 ```
 
 NewSlogLogger adapts a slog.Handler. Messages are only formatted when the handler is enabled for their level. A nil handler returns NopLogger.
+
+The Logger keeps which of its four levels the handler is enabled for: it asks the handler (Handler.Enabled) when it is made, on the caller's goroutine, and again with each message it writes. Under the engine a fingerprinter's line at a level the handler was not enabled for at the last check is neither formatted nor queued, so no application code runs on the probe's goroutine for it; the engine's line about each probe's result goes through the Logger and renews the check, so a change of the handler's level takes effect from the next probe on. Since v0.16.0 (v0.15.0 formatted every line a fingerprinter logged).
 
 #### func NopLogger
 

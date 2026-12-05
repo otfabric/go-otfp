@@ -33,7 +33,8 @@ call it from an observation: it would wait for that observation's own
 bound.
 
 - **Bounded.** The lane holds `core.ObservationQueue` (1024)
-  observations. Past that an observation is dropped and counted.
+  observations, and at most 1 MiB of log text (since v0.16.0). Past either
+  an observation is dropped and counted.
 - **Each delivery has a bound**: the target's per-operation timeout
   (`Target.EffectiveTimeout`), and no longer than the probe's bound
   (`ProbeTimeout`). A delivery still running then is abandoned: it keeps
@@ -54,10 +55,18 @@ bound.
 `core.Logger` (`Debugf`/`Infof`/`Warnf`/`Errorf`) receives diagnostic output.
 Set `EngineConfig.Logger` (or `Options.Logger` for a lone fingerprinter).
 `NopLogger()` discards everything; `NewSlogLogger(handler)` adapts a
-`log/slog` handler and only formats messages the handler is enabled for. At
+`log/slog` handler and only formats messages the handler is enabled for.
+It keeps which levels those are, asking the handler when it is made and
+again with each message it writes, so that under the engine a
+fingerprinter's line at a disabled level is neither formatted nor queued
+(since v0.16.0). A change of the handler's level takes effect from the
+next probe on: the engine's line about each probe's result renews the
+check. At
 debug level the engine logs each probe's result, and sessions log the
-bytes they send and receive. Of the datagrams a UDP round trip discards, the
-first four are logged with their bytes and the rest as one count.
+bytes they send and receive: at most the first 256 octets of each probe
+and response, and the length of a longer one (since v0.16.0). Of the
+datagrams a UDP round trip discards, the first four are logged with their
+bytes and the rest as one count.
 
 The engine's `Logger` is called on the observation lane, one call at a
 time. A fingerprinter run by the engine logs through `Options.Logger`,
