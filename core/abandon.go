@@ -59,6 +59,14 @@ type EngineStats struct {
 	// counted (DroppedFacts, DroppedObservations), and no probe is
 	// refused. Since v0.14.0.
 	AbandonedObservations int
+	// AbandonedTotal counts every call that ever counted in Abandoned,
+	// both categories, the session hook's calls included: it only grows,
+	// so a call abandoned and returned between two calls of Stats is still
+	// seen. Since v0.17.0.
+	AbandonedTotal uint64
+	// AbandonedObservationsTotal is the part of AbandonedTotal that
+	// counted in AbandonedObservations. Since v0.17.0.
+	AbandonedObservationsTotal uint64
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
@@ -97,8 +105,10 @@ func (e *Engine) Stats() EngineStats {
 	b := e.budget
 	b.mu.Lock()
 	n, o := b.count[catProbe], b.count[catObservation]
+	tn, to := b.total[catProbe], b.total[catObservation]
 	b.mu.Unlock()
-	return EngineStats{Abandoned: n + o, AbandonedObservations: o, RefusedAtCapacity: b.refused.Load(),
+	return EngineStats{Abandoned: n + o, AbandonedObservations: o,
+		AbandonedTotal: tn + to, AbandonedObservationsTotal: to, RefusedAtCapacity: b.refused.Load(),
 		DroppedFacts: b.dropped.Load(), DroppedObservations: b.droppedObs.Load(), RecoveredPanics: b.panics.Load(),
 		ExitedErrorMethods: b.exited.Load(), FailedObservations: b.failed.Load(), FailedGates: b.gates.Load()}
 }
@@ -117,9 +127,10 @@ const (
 // the Engine and outlives every scan, so a scan never starts with a fresh
 // count while calls of an earlier one still run.
 type budget struct {
-	mu    sync.Mutex // guards count
+	mu    sync.Mutex // guards count and total
 	max   int
 	count [categories]int
+	total [categories]uint64 // every unit ever taken: count only grows here
 
 	refused, dropped, droppedObs, panics, exited, failed, gates atomic.Uint64
 }
@@ -143,9 +154,14 @@ func (b *budget) admit(c category) bool {
 // recovered counts a recovered panic.
 func (b *budget) recovered() { b.panics.Add(1) }
 
+// add changes the count of category c by n; a unit taken (n > 0) also
+// counts in the category's total.
 func (b *budget) add(c category, n int) {
 	b.mu.Lock()
 	b.count[c] += n
+	if n > 0 {
+		b.total[c] += uint64(n)
+	}
 	b.mu.Unlock()
 }
 

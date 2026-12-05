@@ -45,7 +45,9 @@ bound.
   one returns.
 - **Failures are counted.** A delivery that panics is recovered, one that
   calls `runtime.Goexit` ends only the lane's goroutine; both count in
-  `FailedObservations`, and the lane goes on.
+  `FailedObservations`, and the lane goes on. Values of the application
+  that a line shows and that are rendered on the lane, such as the panic
+  value of an error method, are rendered inside this containment.
 - **Dropped, not waited for.** A fact dropped counts in `DroppedFacts`, a
   log line or an `OnResult` call in `DroppedObservations`. Nothing is
   refused for an observation, and no observation uses the probes' budget.
@@ -140,6 +142,7 @@ observations. `Engine.Stats()` reports:
 |---|---|
 | `Abandoned` | calls the engine stopped waiting for that have not returned, both categories; also the calls of a `Dialer` connection's method that a built-in fingerprinter's session makes when the probe's context ends (`Options.AfterFunc`, v0.14.0), while they run |
 | `AbandonedObservations` | the part of `Abandoned` that only observes: deliveries of `OnProbe`, `Observer.OnResult` and the `Logger` that outlasted their bound (v0.14.0) |
+| `AbandonedTotal`, `AbandonedObservationsTotal` | every call that ever counted in `Abandoned` and `AbandonedObservations`, the session hook's included; they only grow, so a call abandoned and returned between two polls is still seen (v0.17.0) |
 | `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Observations never refuse a probe |
 | `DroppedFacts` | `ProbeFact`s not given to `OnProbe`: the lane was full, or the observations' budget |
 | `DroppedObservations` | log lines and `Observer.OnResult` calls dropped for the same reasons (v0.15.0) |

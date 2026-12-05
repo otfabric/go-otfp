@@ -517,6 +517,14 @@ type EngineStats struct {
 	// counted (DroppedFacts, DroppedObservations), and no probe is
 	// refused. Since v0.14.0.
 	AbandonedObservations int
+	// AbandonedTotal counts every call that ever counted in Abandoned,
+	// both categories, the session hook's calls included: it only grows,
+	// so a call abandoned and returned between two calls of Stats is still
+	// seen. Since v0.17.0.
+	AbandonedTotal uint64
+	// AbandonedObservationsTotal is the part of AbandonedTotal that
+	// counted in AbandonedObservations. Since v0.17.0.
+	AbandonedObservationsTotal uint64
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the

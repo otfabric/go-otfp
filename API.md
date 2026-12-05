@@ -210,6 +210,8 @@ const ObservationQueue = 1024                   // v0.15.0: observations the lan
 type EngineStats struct {                       // v0.12.0
 	Abandoned                       int    // calls stopped waiting for, still running, both categories
 	AbandonedObservations           int    // v0.14.0: of Abandoned, OnProbe, Observer.OnResult and the Logger
+	AbandonedTotal                  uint64 // v0.17.0: every call that ever counted in Abandoned (only grows)
+	AbandonedObservationsTotal      uint64 // v0.17.0: of AbandonedTotal, the observations
 	RefusedAtCapacity, DroppedFacts uint64
 	DroppedObservations             uint64 // v0.15.0: log lines and OnResult calls dropped
 	RecoveredPanics                 uint64 // error methods that panicked while a scan inspected them
@@ -256,7 +258,8 @@ wraps `ErrAbandoned` and the context's error (`context.DeadlineExceeded` at
 the bound; a pending `Authorize` refuses, `ErrLateDecision`), unless the
 result was already settled. Code still running is abandoned: it is not
 interrupted, nothing it returns later is reported, and it counts in
-`Stats().Abandoned` until it returns. Abandoned calls are counted in two
+`Stats().Abandoned` until it returns; `AbandonedTotal` keeps every such
+call for good (since v0.17.0). Abandoned calls are counted in two
 categories with a budget of `MaxAbandoned` each: probes and decisions, at
 whose bound new probes are refused at once, without calling any
 application code (`RefusedByCapacity`, `ErrCapacity`); and observations
