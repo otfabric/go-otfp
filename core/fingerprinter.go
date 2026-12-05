@@ -54,6 +54,9 @@ type Options struct {
 	// meter counts what the probe's connections carry, for
 	// EngineConfig.OnProbe; nil otherwise.
 	meter *meter
+	// budget is the engine's, for AfterFunc; nil for options the engine
+	// did not make.
+	budget *budget
 }
 
 // Log returns the logger, never nil.

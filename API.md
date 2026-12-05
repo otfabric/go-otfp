@@ -118,6 +118,7 @@ type Options struct { Mode Mode; Trace bool; Logger Logger; MaxIntrusiveness Int
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 func (Options) Dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
 func (Options) Note(Anomaly)   // counts an anomaly in the probe's facts (OnProbe)
+func (Options) AfterFunc(ctx context.Context, bound time.Duration, f func()) (stop func() bool) // v0.14.0: counted context.AfterFunc
 
 type Info struct {
 	Protocol      Protocol
@@ -190,7 +191,8 @@ type EngineConfig struct {
 	Logger                  Logger
 	Authorize               Authorizer      // v0.11.0: decides each probe before it is sent
 	OnProbe                 func(ProbeFact) // v0.11.0: typed facts of every probe
-	MaxAbandoned            int             // v0.12.0: abandoned calls before new probes are refused
+	MaxAbandoned            int             // v0.12.0: abandoned calls of each category before new probes are refused (probes) or facts dropped (observations)
+	ProbeTimeout            time.Duration   // v0.14.0: the engine's bound of one probe; 0: DefaultProbeTimeoutFactor × Target.EffectiveTimeout(); never disabled
 }
 func DefaultEngineConfig() EngineConfig  // early stop, stop on refused, read-only
 func SafeEngineConfig() EngineConfig     // + passive only, likely-first, 250ms pacing
@@ -204,12 +206,15 @@ func (*Engine) Config() EngineConfig
 func (*Engine) Stats() EngineStats              // v0.12.0
 
 type EngineStats struct {                       // v0.12.0
-	Abandoned                       int    // calls stopped waiting for, still running
+	Abandoned                       int    // calls stopped waiting for, still running, both categories
+	AbandonedObservations           int    // v0.14.0: of Abandoned, OnProbe, Observer.OnResult and the Logger
 	RefusedAtCapacity, DroppedFacts uint64
 	RecoveredPanics                 uint64 // error methods that panicked while a scan inspected them
 	ExitedErrorMethods              uint64 // v0.13.0: error methods that called runtime.Goexit
+	FailedObservations              uint64 // v0.14.0: OnResult and Logger calls that panicked or called runtime.Goexit
 }
 const DefaultMaxAbandoned = 64                  // v0.12.0
+const DefaultProbeTimeoutFactor = 10            // v0.14.0
 
 type Report struct {
 	Target     Target
@@ -235,20 +240,38 @@ Each probe runs on a goroutine of the engine's own, also in a sequential
 scan, which waits for it: a fingerprinter or a callback that calls
 `runtime.Goexit` ends that goroutine only.
 
-Since v0.12.0 the engine waits for application code of a probe (the
-fingerprinter, a `Dialer`, the `Observer`, the `Logger`, `Authorize`,
-`OnProbe`) only until the probe's context ends: `Scan` and `Detect` then
-return, and the probe's result is an error that wraps `ErrAbandoned` and the
-context's error (a pending `Authorize` refuses, `ErrLateDecision`). Code
-still running is abandoned: it is not interrupted, nothing it returns later
-is reported, and it counts in `Stats().Abandoned` until it returns. With
-`MaxAbandoned` such calls running, new probes are refused at once, without
-calling any application code (`RefusedByCapacity`, `ErrCapacity`), and
-facts are dropped and counted. A context that never ends is waited for, as
-before. A probe whose context ended before it started is not started.
+The engine waits for application code of a probe (the fingerprinter, a
+`Dialer`, the `Observer`, the `Logger`, `Authorize`, `OnProbe`) only until
+the probe's context ends (since v0.12.0) or the probe's bound passes (since
+v0.14.0): `EngineConfig.ProbeTimeout`, by default `DefaultProbeTimeoutFactor`
+times the target's per-operation timeout. The bound holds whatever the
+scan's context, `context.Background()` included, and no value disables it.
+`Scan` and `Detect` then return, and the probe's result is an error that
+wraps `ErrAbandoned` and the context's error (`context.DeadlineExceeded` at
+the bound; a pending `Authorize` refuses, `ErrLateDecision`), unless the
+result was already settled. Code still running is abandoned: it is not
+interrupted, nothing it returns later is reported, and it counts in
+`Stats().Abandoned` until it returns. Abandoned calls are counted in two
+categories with a budget of `MaxAbandoned` each: probes and decisions, at
+whose bound new probes are refused at once, without calling any
+application code (`RefusedByCapacity`, `ErrCapacity`); and observations
+(`OnProbe`, `Observer.OnResult`, the `Logger`), at whose bound facts are
+dropped and counted, and nothing is refused. A delivery to `OnProbe` is
+waited for at most the target's per-operation timeout. A probe whose
+context ended before it started is not started.
+
+`Fingerprinter.Info` is called once, by `Registry.Register`; the engine and
+the registry go by what it returned and never call it again (since
+v0.14.0). `Observer.OnStart` is an audit gate that fails closed: when it
+panics, calls `runtime.Goexit` or is abandoned, the fingerprinter is not
+called. `Observer.OnResult` and the `Logger` only observe (since v0.14.0):
+they are called once the result is settled and the scan has decided whether
+it stops, and one that panics, calls `runtime.Goexit` or blocks changes
+neither; it is counted (`FailedObservations`, `AbandonedObservations`).
 
 A scan inspects each probe's error (`StopOnRefused`) on the probe's
-goroutine, as its last step, sequential and parallel scans alike (v0.13.0).
+goroutine, sequential and parallel scans alike (v0.13.0), once the result
+is settled and before the observers (v0.14.0).
 A method of that error that blocks is abandoned when the probe's context
 ends and counted like any other call; the probe's result is the one it had
 settled. One that panics is recovered, counted (`RecoveredPanics`) and

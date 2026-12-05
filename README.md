@@ -167,6 +167,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"time"
 
 	otfp "github.com/otfabric/go-otfp"
 	"github.com/otfabric/go-otfp/core"
@@ -174,7 +175,9 @@ import (
 
 func main() {
 	engine := otfp.NewEngine(core.EngineConfig{Mode: core.ModeIdentify})
-	report, err := engine.Scan(context.Background(), core.Target{
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	report, err := engine.Scan(ctx, core.Target{
 		Host: "10.0.0.5", Port: 502,
 	})
 	if err != nil {
@@ -185,6 +188,11 @@ func main() {
 	}
 }
 ```
+
+The context bounds the whole scan. The engine also bounds each probe on its
+own (`EngineConfig.ProbeTimeout`, by default ten times the target's
+per-operation timeout), so a scan returns even under `context.Background()`
+when a hook of the application blocks.
 
 Detect a single protocol with `engine.Detect(ctx, target, core.ProtocolModbus)`,
 or build a custom registry from `core.NewRegistry()` and your own

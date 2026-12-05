@@ -350,7 +350,9 @@ func TestC05AtCapacityRefusesPromptly(t *testing.T) {
 		t.Errorf("the refusal took %v", d)
 	}
 	st := e.Stats()
-	if obs.start.entries.Load() != 2 || st.RefusedAtCapacity != 1 || st.DroppedFacts != dropped+1 || facts.Load() != waitFacts {
+	// The refusal's fact is delivered: observations have a budget of their
+	// own, which the abandoned probes do not use.
+	if obs.start.entries.Load() != 2 || st.RefusedAtCapacity != 1 || st.DroppedFacts != dropped || facts.Load() != waitFacts+1 {
 		t.Errorf("OnStart entered %d times (want 2), stats %+v (dropped before %d), facts %d -> %d",
 			obs.start.entries.Load(), st, dropped, waitFacts, facts.Load())
 	}
@@ -443,9 +445,6 @@ func (f *infoFP) Detect(context.Context, Target, Options) (Result, error) {
 func TestC02InfoReentersTheRegistry(t *testing.T) {
 	reg := NewRegistry()
 	a := &infoFP{info: modbusInfo}
-	if err := reg.Register(a); err != nil {
-		t.Fatal(err)
-	}
 	var reentered atomic.Int64
 	a.call = func() {
 		reentered.Add(1)
@@ -454,7 +453,8 @@ func TestC02InfoReentersTheRegistry(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := reg.Register(&infoFP{info: s7Info})
+		// Register calls Info once, with no lock held: it may re-enter.
+		err := errors.Join(reg.Register(a), reg.Register(&infoFP{info: s7Info}))
 		_ = reg.Get(ProtocolModbus, TCP)
 		r, derr := NewEngine(reg, EngineConfig{}).Detect(context.Background(), loopback, ProtocolModbus)
 		if derr == nil && r.Protocol != ProtocolModbus {

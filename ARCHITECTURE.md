@@ -56,19 +56,29 @@ it, sorts the results and picks the best.
   meter: `Options.Dial` wraps each connection to count its octets, and
   `wire.Session` notes the anomalies it tolerates (`Options.Note`).
 
-- **Waiting for application code** — the engine waits for a probe, a
-  decision or a fact only until the probe's context ends (`job` in
-  `core/abandon.go`). After that it abandons the call: the scan goes on or
-  returns, the probe's result is an `ErrAbandoned` error (a refusal for a
-  pending decision), and the abandoned goroutine reports nothing more. One
-  budget per `Engine`, which outlives every scan, counts the abandoned calls
-  until they return; at `MaxAbandoned` the engine refuses new probes before
-  any application code runs, and drops facts. The registry keeps each
-  fingerprinter's `Info` from `Register`, so no `Info` runs under its lock.
-  Whether a probe's result stops the scan (`stopAfter`, which calls the
-  methods of its error) is decided on the probe's goroutine, as its last
-  step, in sequential and parallel scans: the scan waits for it only until
-  the probe's context ends, and no lock is held while it runs.
+- **Waiting for application code** — the engine runs every call of
+  application code in a job (`core/abandon.go`) and waits for it only until
+  the probe's context ends. That context carries the probe's bound
+  (`ProbeTimeout`), whatever the scan's context, so every wait is bounded;
+  a delivery to `OnProbe` is waited for at most one per-operation timeout.
+  After that the engine abandons the call: the scan goes on or returns,
+  the probe's result is an `ErrAbandoned` error (a refusal for a pending
+  decision) unless it was settled, and the abandoned goroutine reports
+  nothing more. A budget per `Engine`, which outlives every scan, counts
+  the abandoned calls until they return, in two categories: probes and
+  decisions, at whose bound (`MaxAbandoned`) new probes are refused before
+  any application code runs; and observations, at whose bound facts are
+  dropped. The registry calls each fingerprinter's `Info` once, at
+  `Register`, with no lock held, and the engine goes by what it returned:
+  neither the goroutine of `Scan` nor the goroutine a parallel scan starts
+  for a probe calls application code. A probe runs in phases on its
+  goroutine: the decisions, `OnStart` and the fingerprinter up to the
+  settled result; whether that result stops the scan (`stopAfter`, which
+  calls the methods of its error); the `Logger` and `OnResult`; the
+  `ProbeFinished` fact. A `runtime.Goexit` ends the phase it happens in,
+  and the probe resumes at the next one from a deferred call, so an
+  observer or an error method that ends its goroutine changes neither the
+  result nor the decision. No lock is held while application code runs.
 
 `best()` chooses the matched result with the highest confidence; among equal
 confidences a refining protocol beats the one it refines.

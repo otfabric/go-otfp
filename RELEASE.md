@@ -3,6 +3,74 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.14.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.13.1
+
+Every wait of the engine for application code now has a bound of the library's own, `context.Background()` included. Observation callbacks no longer change what a scan reports or sends. `Fingerprinter.Info` is called only by `Register`. The session hook that ends a probe's I/O is counted (otfabric/engineering policy 1.9, CONC-R01 and CONC-R02; ADR-0021 Decision 3). No exported identifier is removed or changed; the additions are listed below. `otprobe` is unchanged and still built on go-otfp v0.13.0; it moves to this release in a release of its own.
+
+### Breaking
+
+- **Each probe has a bound of the engine's own.** `EngineConfig.ProbeTimeout` bounds how long the engine waits for one probe, all its steps included. Zero or negative means `DefaultProbeTimeoutFactor` (10) times the target's per-operation timeout (`Target.EffectiveTimeout`), so 30 s by default. No value disables it. Past it, the probe is abandoned and counted as when its context ends: the result's error wraps `ErrAbandoned` and `context.DeadlineExceeded`. Before, a context that never ends (`context.Background()`) was waited for without a bound. A fingerprinter, `Dialer`, `Authorize` or `Observer.OnStart` of the application that runs longer than the bound now ends its probe with that error. So does a built-in fingerprinter that makes more than ten waits of up to one timeout each, for example against a peer that answers each request just before its timeout, or with a long list of `s7` `CalledTSAPs`; its context ends at the bound, so it stops at once. Set `ProbeTimeout` to allow more time.
+- **`Observer.OnResult` and the `Logger` only observe.** A probe now decides whether its result stops the scan (`stopAfter`) as soon as the result is settled, before any observer is called. An `OnResult` or `Logger` call that panics or calls `runtime.Goexit` no longer replaces the probe's result with a `*DetectError` of operation `observer` or `logger`. It no longer cancels the early stop, sends a further probe or changes `Report.Best`: the result stays, and the failure is counted (`EngineStats.FailedObservations`). One that blocks is abandoned as before, but the probe's result is the settled one, not an `ErrAbandoned` error. A consumer that read such an error result as a failed observer now finds the probe's own result and the counter.
+- **The Logger a fingerprinter gets in its `Options` recovers panics.** `Options.Logger` is a wrapper of `EngineConfig.Logger`. A panic in the application's Logger, where a fingerprinter calls it, is recovered and counted (`FailedObservations`), and the probe goes on; before, it became the probe's error. A `runtime.Goexit` or a block there still ends or holds the probe (LIMITATIONS.md). A fingerprinter that type-asserts `Options.Logger` to the application's type no longer gets it.
+- **Observations have a budget of their own.** Abandoned `OnProbe`, `OnResult` and `Logger` calls count against a second `MaxAbandoned` (`EngineStats.AbandonedObservations`): at its bound facts are dropped and counted, and no probe is refused. Before, they shared one budget with probes, so an `OnProbe` that blocked for one target refused probes of every target. `EngineStats.Abandoned` is the sum of both categories.
+- **`Fingerprinter.Info` is called once, by `Register`.** `Registry.Get`, `All`, `Plan`, `Protocols` and the engine go by the `Info` that `Register` kept, and never call `Info` again. An `Info` whose answer changes after `Register` is no longer followed.
+- **The session hook is counted.** When a probe's context ends, a built-in fingerprinter's session calls the `Dialer` connection's `SetDeadline` to end its I/O. That call is application code. It now runs through `Options.AfterFunc`: it counts in `EngineStats.Abandoned` (category of probes) while it runs, and the session's `Close` waits for it at most one timeout. When that category is full as the session starts, the hook is not armed, and the session's I/O ends at its own deadline.
+- **Allocations.** A `Detect` with no decision point allocates 8 times (was 4), and a `Scan` of one probe 14 (was 12): the probe's bound.
+
+### Added
+
+- `core.EngineConfig.ProbeTimeout` and `core.DefaultProbeTimeoutFactor`.
+- `core.EngineStats.AbandonedObservations` and `core.EngineStats.FailedObservations`.
+- `core.Options.AfterFunc`: a `context.AfterFunc` whose call is counted in the engine's budget and recovered, with a stop that waits for it at most a bound. The built-in sessions use it; a fingerprinter of the application's may.
+
+### Fixed
+
+- **`Info` ran outside the engine's waiting.** A parallel scan called `Info` on a probe's goroutine that it waited for without a bound, where a panic ended the process; a sequential scan, `Detect`, `Plan` and the registry called it on the caller's goroutine. Now no `Info` runs after `Register`.
+- **A failing observer changed a scan's outcome.** See Breaking: an `OnResult` or `Logger` that panics, calls `runtime.Goexit` or blocks changes neither a result, the early stop, the probes sent nor `Report.Best`.
+- **An `OnProbe` that blocked refused unrelated probes.** See Breaking: separate budgets.
+- **A context that never ends was waited for without a bound.** See Breaking: `ProbeTimeout`.
+- **The session hook ran uncounted.** See Breaking.
+- The default bound saturates: a target timeout above a tenth of the `time.Duration` range does not wrap it to a negative value.
+
+### Correction to v0.12.0
+
+The notes of v0.12.0 and the documentation of v0.12.0 to v0.13.1 claimed more than the code did:
+
+- v0.12.0 said that at `MaxAbandoned` new probes are refused "without calling any application code". A scan called `Fingerprinter.Info` before that check. Since v0.14.0, it is true.
+- v0.12.0 said that `Scan` and `Detect` return when the probe's context ends. That held for the callbacks it listed, and not for `Info`, nor for the end of a parallel scan, which waited for each probe's goroutine without a bound. Since v0.14.0, it holds for every wait, and a context that never ends is bounded by `ProbeTimeout`.
+- ARCHITECTURE.md and the comment of the parallel scan's wait (`core/engine.go`) said that a probe's goroutine calls application code only inside jobs. `Info` ran outside them. Both are corrected.
+- `EngineConfig.OnProbe` said that it "cannot change what the engine does". One that blocked used the budget that refuses probes. Since v0.14.0 it cannot.
+- v0.12.0 had no Breaking and no Consumers section, although it changed default behaviour: `Scan` and `Detect` returned at the context's end with `ErrAbandoned` results where they had waited, and probes were refused at 64 abandoned calls (`RefusedByCapacity`). Its only consumer, `otprobe`, moved to it in v0.13.1, whose notes describe the effect.
+
+### Documentation
+
+- API.md, ARCHITECTURE.md ("Waiting for application code"), OBSERVABILITY.md, SECURITY.md and the contracts of `EngineConfig`, `Observer`, `Logger`, `Registry` and `Engine.Scan` describe the probe's bound, the two categories, `Info` at `Register` and `OnStart` as an audit gate. `OnStart` fails closed: when it panics, calls `runtime.Goexit` or is abandoned, the probe is not sent. The README's quick start bounds its context and names `ProbeTimeout`. API.md and LIMITATIONS.md no longer say that a context that never ends is waited for.
+- LIMITATIONS.md: a `Logger` a fingerprinter calls is a step of its probe; `MaxAbandoned` is checked when a probe starts, so concurrent scans can exceed it; a probe the early stop cancelled gives its `MaxConcurrency` slot back when it is abandoned; a probe still in I/O at the deadline is usually reported as abandoned, not as a timeout.
+- TESTING.md: rows C1, C2, C5, C8, C10, C11 and C12. C5 has a budget per category, C8 cites tests that assert the outcome is unchanged, the `Info` cases are in C1, C2 and C10, and C11 applies.
+
+### Tests
+
+- `core/bounds_test.go` (testing/synctest; each test fails on v0.13.1):
+  - `TestInfoIsCalledOnlyAtRegister`: `Info` called once, and an `Info` that blocks (sequential and parallel), calls `runtime.Goexit` (sequential and parallel) or panics (parallel, in a child process) after `Register`.
+  - `TestObserverFailureKeepsTheOutcome`: `OnResult` that panics, calls `runtime.Goexit` or blocks, and a `Logger` that panics, sequential and parallel. The match, the early stop, the probes sent and `Report.Best` are unchanged, and the failure is counted.
+  - `TestAbandonedObservationsRefuseNoProbe`: blocked `OnProbe` calls for one target refuse no probe of another.
+  - `TestTheCancellationHookIsCounted`: the session hook is counted under `MaxAbandoned`.
+  - `TestScanWithoutDeadlineIsBounded`: `context.Background()`, sequential and parallel, the default and a configured `ProbeTimeout`.
+  - `TestOnStartIsAnAuditGate`: `OnStart` that panics, calls `runtime.Goexit` or blocks, sequential and parallel; the probe is not sent.
+- `core`:
+  - `TestProbeBound`.
+  - `TestObserverThatDoesNotReturnNormally`, `TestLoggerThatDoesNotReturnNormally` and `TestGoexitEndsOneProbeOnly` now assert that a failing `OnResult` or `Logger` keeps the result.
+  - `TestC05AtCapacityRefusesPromptly` asserts that a refused probe's fact is delivered.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe, go-otfp v0.13.0) is unchanged here; it moves to v0.14.0 in a release of its own, which adjusts its exit code `10` (internal). A failure of its `--debug` observer's `OnResult` or of a `Logger` is no longer a probe's result; its `OnStart` writes to stderr, and one that blocks there ends its probe at the bound. Its scans run under `--deadline` or an interrupt, and its probes are the built-in fingerprinters. A probe of more than ten slow waits now ends at the default `ProbeTimeout` (ten times `--timeout`) with `ErrAbandoned`, and that bump classifies it as a timeout. No other module in the organisation imports go-otfp (search of the organisation's `go.mod` files).
+
+---
+
 ## v0.13.1
 
 **Date:** 2026-12-05
