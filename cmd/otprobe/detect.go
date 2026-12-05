@@ -480,8 +480,18 @@ func outcome(scans []scan) int {
 // typed errors: a dial or I/O failure (refused, unreachable, reset, TLS
 // handshake) is transport, a deadline is timeout, and a fingerprinter or a
 // callback that failed by itself (the engine reports a panic as a
-// DetectError of op "detect", "observer" or "logger") is internal. Anything else is left to the other results.
+// DetectError of op "detect", "observer" or "logger") is internal. A probe
+// that the scan's context ended, one the engine stopped waiting for
+// (core.ErrAbandoned) or did not start (a DetectError of the context's
+// error), is a timeout when --deadline ended it; an interrupt is reported
+// by detect itself. Anything else is left to the other results.
 func resultKind(err error) kind {
+	if errors.Is(err, core.ErrAbandoned) || isContextEnd(err) {
+		if core.IsTimeout(err) {
+			return kindTimeout
+		}
+		return ""
+	}
 	if te, ok := errors.AsType[*core.TimeoutError](err); ok && te != nil {
 		return kindTimeout
 	}
@@ -499,6 +509,13 @@ func resultKind(err error) kind {
 		return kindTimeout
 	}
 	return ""
+}
+
+// isContextEnd reports whether err is a DetectError whose own error is the
+// end of the scan's context: the engine did not start the probe.
+func isContextEnd(err error) bool {
+	de, ok := errors.AsType[*core.DetectError](err)
+	return ok && de != nil && (de.Err == context.Canceled || de.Err == context.DeadlineExceeded) //nolint:errorlint // the context's own error, not one wrapping it
 }
 
 func hasScheme(s string) bool { return strings.Contains(s, "://") }
