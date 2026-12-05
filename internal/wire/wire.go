@@ -244,10 +244,12 @@ func (s *Session) Record(label string, probe, resp []byte) {
 	s.keep(label, probe, resp)
 }
 
-// debugf passes one line to the caller's Logger. A Logger that does not
-// return normally closes the session first: the panic goes on to the
-// engine, which reports it as the probe's error, and the connection does
-// not outlive the probe, whether or not the fingerprinter defers Close.
+// debugf passes one line to the Logger of the session's Options. Under the
+// engine that Logger only queues the line (core.Options.Logger, since
+// v0.15.0). A Logger that does not return normally, as one a fingerprinter
+// is given outside the engine can, closes the session first: the panic
+// goes on to the caller, and the connection does not outlive the probe,
+// whether or not the fingerprinter defers Close.
 func (s *Session) debugf(format string, args ...any) {
 	returned := false
 	defer func() {

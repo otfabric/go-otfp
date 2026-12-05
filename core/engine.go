@@ -277,13 +277,14 @@ func (r Report) Matches() []Result {
 //
 // Scan inspects each probe's error (StopOnRefused), and the methods of an
 // error a fingerprinter returns are the application's. They run on the
-// probe's goroutine, as the last step of the probe, which the scan waits
-// for only until ctx ends, like the fingerprinter: a method that blocks is
+// probe's goroutine, as the last step of the probe that runs application
+// code, which the scan waits for only until ctx ends or the probe's bound
+// passes, like the fingerprinter: a method that blocks is
 // abandoned and counted (EngineStats.Abandoned), and the probe's result is
 // the one it settled. A method that panics or calls runtime.Goexit leaves
 // the probe's result as it is, and the scan goes on as if that probe did
 // not stop it; a panic is counted (EngineStats.RecoveredPanics) and
-// reported to the Logger with its stack, a Goexit is counted
+// queued for the Logger with its stack, a Goexit is counted
 // (EngineStats.ExitedErrorMethods). This holds for sequential and parallel
 // scans.
 func (e *Engine) Scan(ctx context.Context, target Target) (Report, error) {

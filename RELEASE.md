@@ -63,7 +63,8 @@ The notes of v0.14.0 and the documentation of v0.14.0 and v0.14.1 claimed more t
   - `TestHelperGuards` now covers the queued `Logger` a fingerprinter gets.
   - `TestOnStartIsAnAuditGate` asserts `FailedGates`.
   - `TestC01BlockingCallbackEndsAtTheContext`: an observer that blocks is not waited for; `Detect` returns its match at once.
-  - The tests that read what an observer collected call `Flush` first. `TestObserverCallsTheEngine` (L10) cancels from `OnResult` under `MinInterval`.
+  - The tests that read what an observer collected call `Flush` first. `TestObserverCallsTheEngine` (L10) cancels from `OnResult` under `MinInterval`, and its fingerprinters count atomically, since `OnResult` runs beside the scan.
+- `e2e`: `TestLoggerFailureClosesEveryConnection` counts a fingerprinter's formatted lines per protocol and asserts that the failure is counted.
 
 ### Consumers
 
