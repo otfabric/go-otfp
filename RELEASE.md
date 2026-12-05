@@ -3,6 +3,29 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.15.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.15.0
+
+`otprobe` is built on go-otfp v0.15.0 (was v0.14.0). The library is unchanged.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.15.0. For `otprobe` users:
+  - **`--debug` lines only observe.** The start and result lines are now written from the library's probe facts (`OnProbe`), not from `Observer.OnStart` and `OnResult`. Before, the start line was the library's audit gate. A start line that failed stopped its probe and gave exit `10`, and one that blocked held the probe until its bound. Now no probe waits for a `--debug` line or a log line, and one that fails changes no result. The result line now gives the probe's state, its duration and the octets it sent and received.
+  - **`--debug` lines are written before the result.** `otprobe` waits at most two seconds for the lines still queued when the scans end. A line that is not written by then is left out.
+  - **Exit `10`** no longer covers a failing `--debug` start line: `otprobe` sets no `Observer`.
+
+### Tests
+
+- `cmd/otprobe`:
+  - `TestDebugLinesOnlyObserve`: a `--debug` start line that fails leaves the match and exit `0`, and the lines reach stderr before `otprobe` returns. It fails on v0.14.1 (exit `10`).
+  - `TestAFailingObserverKeepsTheOutcome` waits for the engine's observations (`Engine.Flush`) before it reads the counters.
+  - The `--debug` terminal-text test covers the new lines.
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-05

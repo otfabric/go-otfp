@@ -557,7 +557,12 @@ $ echo $?
 0
 ```
 
-`--debug` logs each probe and its outcome to stderr as it runs.
+`--debug` logs each probe and its outcome to stderr as it runs: a line when
+a probe starts, one when it ends (with the octets it sent and received),
+and the library's debug log. The lines only observe: a probe never waits
+for them, and one that cannot be written changes no result. otprobe waits
+at most two seconds for the lines still queued before it writes the
+result.
 
 The text and table formats are for a terminal: every value that comes from
 a result (a name, a version, an evidence line, an error) is written as
