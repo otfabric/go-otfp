@@ -206,7 +206,8 @@ func (*Engine) Stats() EngineStats              // v0.12.0
 type EngineStats struct {                       // v0.12.0
 	Abandoned                       int    // calls stopped waiting for, still running
 	RefusedAtCapacity, DroppedFacts uint64
-	RecoveredPanics                 uint64 // error methods that panicked in a parallel scan
+	RecoveredPanics                 uint64 // error methods that panicked while a scan inspected them
+	ExitedErrorMethods              uint64 // v0.13.0: error methods that called runtime.Goexit
 }
 const DefaultMaxAbandoned = 64                  // v0.12.0
 
@@ -246,10 +247,14 @@ calling any application code (`RefusedByCapacity`, `ErrCapacity`), and
 facts are dropped and counted. A context that never ends is waited for, as
 before. A probe whose context ended before it started is not started.
 
-In a parallel scan, a method of a probe's error that panics while the
-engine inspects it (`StopOnRefused`) is recovered, counted
-(`RecoveredPanics`) and reported to the `Logger` with its stack; the result
-is kept. In a sequential scan that panic reaches the caller of `Scan`.
+A scan inspects each probe's error (`StopOnRefused`) on the probe's
+goroutine, as its last step, sequential and parallel scans alike (v0.13.0).
+A method of that error that blocks is abandoned when the probe's context
+ends and counted like any other call; the probe's result is the one it had
+settled. One that panics is recovered, counted (`RecoveredPanics`) and
+reported to the `Logger` with its stack; one that calls `runtime.Goexit` is
+counted (`ExitedErrorMethods`). In each case the result is kept and the
+probe does not stop the scan. `Detect` does not inspect the error.
 
 ### Decision point and facts
 

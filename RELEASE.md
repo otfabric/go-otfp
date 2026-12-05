@@ -3,6 +3,44 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.13.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.12.0
+
+A scan decides whether a probe's result stops it on the probe's own goroutine, inside the waiting and accounting that v0.12.0 put around application code (otfabric/engineering policy 1.9, CONC-R01 and CONC-R02). One field is added to `core.EngineStats`; no exported identifier is removed or changed. `otprobe` is unchanged and still built on go-otfp v0.11.0.
+
+### Breaking
+
+- **The methods of a probe's error run on the probe's goroutine, sequential scans included.** With `StopOnRefused`, a scan inspects each probe's error; the `Error`, `Is`, `As` and `Unwrap` methods of an error a fingerprinter returns are the application's. Before, a sequential scan called them on the caller's goroutine after the probe ended, and a parallel scan on the probe's goroutine after the probe was no longer waited for. Now both call them as the probe's last step, on the goroutine the engine runs the probe on. A method must not rely on running on the goroutine that called `Scan`.
+- **A panic in such a method no longer reaches the caller of a sequential `Scan`.** It is recovered as in a parallel scan: the probe's result is kept, the probe does not stop the scan, and the panic is counted (`EngineStats.RecoveredPanics`) and given to `Logger.Errorf` with its stack.
+
+### Changed
+
+- **`Scan` returns when the probe's context ends, also while an error method runs.** Before, a method of a probe's error that blocked held a sequential scan, and the end of a parallel one, until it returned, however long after the context ended. Now the scan stops waiting when the probe's context ends: the probe's result is the one it had settled, it does not stop the scan, and the probe counts as abandoned (`EngineStats.Abandoned`, `MaxAbandoned`) until the method returns.
+
+### Added
+
+- `core.EngineStats.ExitedErrorMethods`: the methods of a probe's error that called `runtime.Goexit` while a scan inspected them.
+
+### Fixed
+
+- **`runtime.Goexit` in a method of a probe's error no longer loses the result or the scan.** In a parallel scan the probe's result was dropped from `Report.Results`; in a sequential scan the caller's goroutine ended. Now the result is kept, the probe does not stop the scan, and the exit is counted (`ExitedErrorMethods`).
+
+### Documentation
+
+- API.md, ARCHITECTURE.md, OBSERVABILITY.md (`ExitedErrorMethods`), TESTING.md (rows C1, C10, C11) and the `Engine.Scan` contract and docs/api describe where error methods run. LIMITATIONS.md no longer lists `runtime.Goexit` in a probe's error.
+
+### Tests
+
+- `core`: `TestC01BlockingErrorMethodEndsAtTheContext` (sequential and parallel), `TestC10GoexitInErrorMethod` (panic and `runtime.Goexit`, sequential and parallel), `TestDetectDoesNotInspectTheError`, `TestAStoppedSequentialScanDoesNotInspectFurtherErrors`.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe, go-otfp v0.11.0): uses `StopOnRefused` through `core.DefaultEngineConfig`, and its `--source-addr`/`--proxy` dialer (internal/netdial); the errors a scan inspects come from go-otfp's fingerprinters, that dialer (`netdial.ReplyError`) and the standard library, whose methods neither block, panic nor call `runtime.Goexit`; its results, exit codes, JSON output and `--debug` lines are unchanged. No other module in the organisation imports go-otfp.
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-04

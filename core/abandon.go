@@ -43,8 +43,12 @@ type EngineStats struct {
 	// engine was at capacity.
 	DroppedFacts uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
-	// a parallel scan recovered (see Engine.Scan).
+	// a scan recovered (see Engine.Scan).
 	RecoveredPanics uint64
+	// ExitedErrorMethods counts the methods of a probe's error that called
+	// runtime.Goexit while a scan inspected them (see Engine.Scan): the
+	// probe's result was kept and did not stop the scan. Since v0.13.0.
+	ExitedErrorMethods uint64
 }
 
 // Stats returns the engine's accounting of abandoned calls. It is safe for
@@ -58,7 +62,7 @@ func (e *Engine) Stats() EngineStats {
 	n := b.abandoned
 	b.mu.Unlock()
 	return EngineStats{Abandoned: n, RefusedAtCapacity: b.refused.Load(), DroppedFacts: b.dropped.Load(),
-		RecoveredPanics: b.panics.Load()}
+		RecoveredPanics: b.panics.Load(), ExitedErrorMethods: b.exited.Load()}
 }
 
 // budget counts the engine's abandoned calls. It belongs to the Engine and
@@ -69,7 +73,7 @@ type budget struct {
 	max       int
 	abandoned int
 
-	refused, dropped, panics atomic.Uint64
+	refused, dropped, panics, exited atomic.Uint64
 }
 
 func newBudget(max int) *budget {

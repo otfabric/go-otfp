@@ -64,8 +64,11 @@ it, sorts the results and picks the best.
   budget per `Engine`, which outlives every scan, counts the abandoned calls
   until they return; at `MaxAbandoned` the engine refuses new probes before
   any application code runs, and drops facts. The registry keeps each
-  fingerprinter's `Info` from `Register`, so no `Info` runs under its lock,
-  and a parallel scan inspects a result's error before it takes its lock.
+  fingerprinter's `Info` from `Register`, so no `Info` runs under its lock.
+  Whether a probe's result stops the scan (`stopAfter`, which calls the
+  methods of its error) is decided on the probe's goroutine, as its last
+  step, in sequential and parallel scans: the scan waits for it only until
+  the probe's context ends, and no lock is held while it runs.
 
 `best()` chooses the matched result with the highest confidence; among equal
 confidences a refining protocol beats the one it refines.
