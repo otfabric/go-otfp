@@ -3,6 +3,45 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.16.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.15.1
+
+The text of the engine's log lines is now bounded. A session's line shows at most 256 octets of a probe or a response. A line that a fingerprinter logs is cut to 4096 octets. The observation lane holds at most 1 MiB of log text. A `NewSlogLogger` again formats only the lines its handler is enabled for, also where a fingerprinter logs. No exported identifier is removed or changed. `otprobe` is unchanged here and moves to this release in a release of its own.
+
+### Changed
+
+- **Session lines show at most 256 octets of each side.** `wire.Session.Record`, which every built-in fingerprinter calls for each exchange, logs at most the first 256 octets of the probe and of the response in hexadecimal, and the length of a longer one. Before, it logged all of them. The exchange trace (`Trace`) is unchanged and keeps the octets within its own bounds.
+- **A fingerprinter's line is cut to 4096 octets.** `Options.Logger`, under the engine, cuts a longer line at a character boundary and appends its length.
+- **The observation lane holds at most 1 MiB of log text.** A line that would take the queued text past that is dropped and counted (`EngineStats.DroppedObservations`), as past `ObservationQueue`.
+- **`NewSlogLogger` keeps its handler's levels.** It asks the handler which of its four levels are enabled (`Handler.Enabled`) when it is made, on the caller's goroutine, and again with each message it writes. Under the engine, a line that a fingerprinter logs at a level the handler was not enabled for at the last check is neither formatted nor queued. A change of the handler's level takes effect from the next probe on: the engine's line about each probe's result renews the check. Loggers of other types are unchanged.
+
+### Correction to v0.15.0
+
+- The godoc of `NewSlogLogger` and OBSERVABILITY.md said that messages are formatted only when the handler is enabled for their level. Under the engine, v0.15.0 formatted every line a fingerprinter logged. Since v0.16.0 it holds.
+
+### Documentation
+
+- API.md, OBSERVABILITY.md (the lane's bounds, session lines, `NewSlogLogger`), LIMITATIONS.md (formatting of a fingerprinter's lines), and the godoc of `Logger`, `ObservationQueue`, `NewSlogLogger` and `wire.Session.Record`.
+
+### Tests
+
+- `core/loglines_test.go` (testing/synctest). Each test fails on v0.15.1:
+  - `TestDisabledLevelIsNotFormatted`: a fingerprinter's Debug line with the handler at Info is not formatted.
+  - `TestSlogLevelChangeTakesEffect`: lowering and raising the handler's level take effect from the next probe on.
+  - `TestLoggedTextIsBounded`: sixteen probes, each recording a 1 MiB response and logging a 2 MiB line of their own while the `Logger` is held, deliver lines of at most 8 KiB and less than 1 MiB in all.
+- `core`:
+  - `TestObservationLane` (text bound): a line past the lane's text bound is dropped and counted, and the text taken for delivery no longer counts.
+  - `TestClip`.
+- `internal/wire`: `TestLoggedOctetsAreBounded`.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe, go-otfp v0.15.0) is unchanged here and moves to v0.16.0 in a release of its own. Its `--debug` handler is at debug level, so every line is still written, with at most 256 octets of each probe and response. No other module in the organisation depends on go-otfp.
+
+---
+
 ## v0.15.1
 
 **Date:** 2026-12-05

@@ -1013,7 +1013,7 @@ func (e *Engine) reportPanic(target Target, p Protocol, v any, stack []byte) {
 	msg := toString(v)
 	e.lane.add(delivery{call: func() {
 		l.Errorf("otfp: %s: a method of the probe's error panicked, the probe's result is kept: %s\n%s", p.Slug(), msg, stack)
-	}, bound: e.observationBound(target)})
+	}, bound: e.observationBound(target), size: len(stack)})
 }
 
 func (e *Engine) wait(ctx context.Context, i int) bool {

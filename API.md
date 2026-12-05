@@ -269,10 +269,12 @@ before it started is not started.
 Observations go through one lane per engine (since v0.15.0): the
 `OnProbe` facts, `Observer.OnResult`, the engine's log lines and the lines
 a fingerprinter logs through `Options.Logger`, which formats them on its
-own goroutine and queues them (the application's `Logger` receives them
-as `"%s"` and the line). A goroutine of the lane's own delivers them in
+own goroutine, cuts them to 4096 octets and queues them (the
+application's `Logger` receives them as `"%s"` and the line; a
+`NewSlogLogger` line at a level its handler is not enabled for is not
+formatted, since v0.16.0). A goroutine of the lane's own delivers them in
 order, one at a time; adding never waits. The lane holds
-`ObservationQueue` observations; past that, or while `MaxAbandoned`
+`ObservationQueue` observations and 1 MiB of log text; past that, or while `MaxAbandoned`
 observations are abandoned, an observation is dropped and counted
 (`DroppedFacts`, `DroppedObservations`). A delivery that panics or calls
 `runtime.Goexit` is counted (`FailedObservations`). Observations can

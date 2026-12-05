@@ -92,10 +92,12 @@ What the application can decide and observe, and where that ends
   `Observer.OnStart`, which the probe waits for.
 - **A fingerprinter's log lines are formatted when they are logged.**
   `Options.Logger` formats each line on the fingerprinter's goroutine
-  before it queues it, also when the application's `Logger` discards that
-  level (`NewSlogLogger` below debug): a `Logger` set at a level that
-  drops the session's byte dumps still pays for formatting them. Leave
-  `EngineConfig.Logger` nil, or `NopLogger()`, when no output is wanted.
+  before it queues it, and cuts it to 4096 octets. A `Logger` of
+  `NewSlogLogger` is the exception: a line at a level its handler was not
+  enabled for at the last check is dropped before it is formatted (since
+  v0.16.0). Any other `Logger` that discards a level still pays for
+  formatting its lines. Leave `EngineConfig.Logger` nil, or `NopLogger()`,
+  when no output is wanted.
 - **No drain of abandoned calls.** The engine has no `Close`. `Flush`
   waits for observations; abandoned probes, decisions and observations
   are known only through `Stats().Abandoned` until they return.

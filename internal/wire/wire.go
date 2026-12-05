@@ -76,7 +76,24 @@ const (
 	// the rest as a count.
 	MaxStrays       = 64
 	maxStraysLogged = 4
+
+	// MaxLoggedOctets bounds the octets of one probe or response that a
+	// session's debug line shows; the rest is counted.
+	MaxLoggedOctets = 256
 )
+
+// octets shows at most MaxLoggedOctets octets in hexadecimal, and how
+// many there are when it shows fewer. It is formatted only when the line
+// is.
+type octets []byte
+
+func (o octets) Format(f fmt.State, _ rune) {
+	if len(o) <= MaxLoggedOctets {
+		fmt.Fprintf(f, "% x", []byte(o))
+		return
+	}
+	fmt.Fprintf(f, "% x ... (%d octets)", []byte(o[:MaxLoggedOctets]), len(o))
+}
 
 // errStrays ends a UDP round trip that read MaxStrays datagrams without
 // its answer among them.
@@ -238,9 +255,10 @@ func (s *Session) Exchanges() []core.Exchange {
 }
 
 // Record adds an exchange to the trace, e.g. for a fingerprinter that does
-// its own I/O on Conn. The trace is bounded; see Exchanges.
+// its own I/O on Conn, and logs it at debug level, at most MaxLoggedOctets
+// of each side. The trace is bounded; see Exchanges.
 func (s *Session) Record(label string, probe, resp []byte) {
-	s.debugf("otfp: %s %s %s: sent % x, received % x", s.proto.Slug(), s.addr, label, probe, resp)
+	s.debugf("otfp: %s %s %s: sent %v, received %v", s.proto.Slug(), s.addr, label, octets(probe), octets(resp))
 	s.keep(label, probe, resp)
 }
 
