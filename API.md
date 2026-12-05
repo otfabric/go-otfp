@@ -205,7 +205,7 @@ func (*Engine) Plan(Target) ([]Probe, error)   // v0.11.0: the probes Scan consi
 func (*Engine) Config() EngineConfig
 func (*Engine) Stats() EngineStats              // v0.12.0
 func (*Engine) Flush(ctx) error                 // v0.15.0: waits for the observations queued before it
-const ObservationQueue = 1024                   // v0.15.0: observations the lane holds before it drops
+const ObservationQueue = 1024                   // v0.15.0: observations the lane holds before it drops (and 1 MiB of log text, 32 MiB of exchanges for OnResult)
 
 type EngineStats struct {                       // v0.12.0
 	Abandoned                       int    // calls stopped waiting for, still running, both categories
@@ -277,9 +277,13 @@ application's `Logger` receives them as `"%s"` and the line; a
 `NewSlogLogger` line at a level its handler is not enabled for is not
 formatted, since v0.16.0). A goroutine of the lane's own delivers them in
 order, one at a time; adding never waits. The lane holds
-`ObservationQueue` observations and 1 MiB of log text; past that, or while `MaxAbandoned`
+`ObservationQueue` observations, 1 MiB of log text and 32 MiB of the
+exchanges (`Result.Exchanges`) of the results it holds for
+`Observer.OnResult`, the one being delivered included (since v0.18.0);
+past that, or while `MaxAbandoned`
 observations are abandoned, an observation is dropped and counted
-(`DroppedFacts`, `DroppedObservations`). A delivery that panics or calls
+(`DroppedFacts`, `DroppedObservations`). The engine's line about a result
+holds only what `Result.String` shows. A delivery that panics or calls
 `runtime.Goexit` is counted (`FailedObservations`). Observations can
 arrive after `Scan` returned: `Engine.Flush(ctx)` waits until those
 queued before it were delivered, abandoned or dropped, or until ctx ends.

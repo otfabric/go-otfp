@@ -74,7 +74,9 @@ type EngineStats struct {
 	// ObservationQueue observations waiting.
 	DroppedFacts uint64
 	// DroppedObservations counts the log lines and Observer.OnResult calls
-	// dropped for the same reasons. Since v0.15.0.
+	// dropped for the same reasons, or past the lane's bound of log text
+	// (since v0.16.0) or of exchanges (see ObservationQueue, since
+	// v0.18.0). Since v0.15.0.
 	DroppedObservations uint64
 	// RecoveredPanics counts the panics in methods of a probe's error that
 	// a scan recovered (see Engine.Scan).
@@ -121,6 +123,12 @@ const (
 	catProbe       category = iota // probes, decisions and the audit gate
 	catObservation                 // OnProbe, Observer.OnResult, the Logger
 	categories
+
+	// catNone is a step of library code that waits for a job of its own
+	// which counts itself (decide waiting for Authorize): abandoned there,
+	// the waiting job counts nothing, so that one call of the application
+	// counts once.
+	catNone = categories
 )
 
 // budget counts the engine's abandoned calls, by category. It belongs to
@@ -155,8 +163,11 @@ func (b *budget) admit(c category) bool {
 func (b *budget) recovered() { b.panics.Add(1) }
 
 // add changes the count of category c by n; a unit taken (n > 0) also
-// counts in the category's total.
+// counts in the category's total. catNone counts nothing.
 func (b *budget) add(c category, n int) {
+	if c == catNone {
+		return
+	}
 	b.mu.Lock()
 	b.count[c] += n
 	if n > 0 {
@@ -222,7 +233,8 @@ func (j *job) exit() {
 
 // wait waits for the job until ctx ends; ctx always ends (see job). It
 // reports true when it abandoned the job, which then counts in the budget
-// until it ends, and false when the job ended first.
+// until it ends (unless it was in a step of catNone, see enter), and false
+// when the job ended first.
 func (j *job) wait(ctx context.Context) bool {
 	select {
 	case <-j.done:
@@ -242,3 +254,15 @@ func (j *job) wait(ctx context.Context) bool {
 // abandoned reports whether the waiter has abandoned the job. Call with
 // j.mu held.
 func (j *job) abandoned() bool { return j.state == jobAbandoned }
+
+// enter makes c the category of the job's current step. A job abandoned in
+// a step of catNone counted nothing; when it goes on into a step of a
+// category, it counts there from then on, until it ends. Call with j.mu
+// held.
+func (j *job) enter(c category) {
+	j.cat = c
+	if j.state == jobAbandoned && j.took == catNone && c != catNone {
+		j.took = c
+		j.b.add(c, 1)
+	}
+}

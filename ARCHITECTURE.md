@@ -60,8 +60,10 @@ it, sorts the results and picks the best.
   logs through `Options.Logger` (formatted on the fingerprinter's
   goroutine, then queued). A goroutine of the lane's own delivers them in
   order while there are any; adding to the queue never waits. The queue
-  holds `ObservationQueue` observations; past that, or while the
-  observations' budget is full, an observation is dropped and counted. A
+  holds `ObservationQueue` observations, 1 MiB of log text and 32 MiB of
+  the exchanges of the results queued for `Observer.OnResult` and the one
+  being delivered; past that, or while the observations' budget is full,
+  an observation is dropped and counted. A
   delivery that outlasts its bound (the target's per-operation timeout)
   is abandoned and counted, and the lane goes on with a new goroutine.
   `Engine.Flush` waits for what was queued before it. No probe, scan or

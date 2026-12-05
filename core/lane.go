@@ -11,8 +11,10 @@ import (
 // ObservationQueue is the number of observations an engine holds for
 // delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log
 // lines, results and probe facts. Past it, an observation is dropped and
-// counted. The lane also holds at most 1 MiB of log text; a line past that
-// is dropped and counted the same way (since v0.16.0). Since v0.15.0.
+// counted. The lane also holds at most 1 MiB of log text, and at most 32
+// MiB of the exchanges (Result.Exchanges) of the results it holds for
+// Observer.OnResult; an observation past either is dropped and counted the
+// same way (text since v0.16.0, exchanges since v0.18.0). Since v0.15.0.
 const ObservationQueue = 1024
 
 // observationText bounds the octets of log text an engine's lane holds:
@@ -20,10 +22,19 @@ const ObservationQueue = 1024
 // dropped and counted, as past ObservationQueue.
 const observationText = 1 << 20
 
+// observationTrace bounds the octets of exchanges (Result.Exchanges: the
+// probes and responses of a result) that an engine's lane holds: in the
+// results queued for Observer.OnResult and in the one being delivered.
+// Past it, a result is dropped and counted, as past ObservationQueue. A
+// delivery the lane abandons no longer counts: it counts in the
+// observations' budget (MaxAbandoned) instead.
+const observationTrace = 32 << 20
+
 // lane delivers an engine's observations to the application, in the order
 // they were queued, on a goroutine of the lane's own: no probe, scan or
-// dispatcher ever waits for one. It holds at most cap observations; past
-// that, or while the observations' budget (MaxAbandoned) is full, an
+// dispatcher ever waits for one. It holds at most cap observations,
+// maxBytes octets of log text and maxTrace octets of exchanges; past
+// those, or while the observations' budget (MaxAbandoned) is full, an
 // observation is dropped and counted. A delivery that outlasts its bound
 // is abandoned: it keeps running and counts in the budget of abandoned
 // observations until it returns, and the lane goes on with a new
@@ -35,10 +46,12 @@ type lane struct {
 	b        *budget
 	cap      int
 	maxBytes int // of log text queued (observationText)
+	maxTrace int // of exchanges queued or being delivered (observationTrace)
 
 	mu     sync.Mutex // guards the fields below and every worker's
 	q      []delivery
 	bytes  int           // of log text in q
+	traced int           // of exchanges in q and in the delivery of worker
 	worker *worker       // the goroutine delivering, or nil
 	queued uint64        // observations accepted
 	done   uint64        // of those, delivered, abandoned or dropped
@@ -52,6 +65,16 @@ type delivery struct {
 	bound time.Duration
 	fact  bool // a ProbeFact: dropped facts count in DroppedFacts
 	size  int  // octets of log text the delivery holds
+	trace int  // octets of exchanges the delivery holds (traceOctets)
+}
+
+// traceOctets is the number of octets of the probes and responses in x.
+func traceOctets(x []Exchange) int {
+	n := 0
+	for _, e := range x {
+		n += len(e.Probe) + len(e.Response)
+	}
+	return n
 }
 
 // worker is one goroutine of a lane.
@@ -60,22 +83,25 @@ type worker struct {
 	busy      bool      // a delivery is running
 	deadline  time.Time // when the running delivery is abandoned
 	abandoned bool      // the lane stopped waiting for the running delivery
+	trace     int       // octets of exchanges the running delivery holds, while counted in lane.traced
 }
 
 func newLane(b *budget, capacity int) *lane {
-	return &lane{b: b, cap: capacity, maxBytes: observationText}
+	return &lane{b: b, cap: capacity, maxBytes: observationText, maxTrace: observationTrace}
 }
 
 // add queues an observation, or drops and counts it. It never waits.
 func (l *lane) add(d delivery) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.q) >= l.cap || l.bytes+d.size > l.maxBytes || (l.worker == nil && !l.b.admit(catObservation)) {
+	if len(l.q) >= l.cap || l.bytes+d.size > l.maxBytes || l.traced+d.trace > l.maxTrace ||
+		(l.worker == nil && !l.b.admit(catObservation)) {
 		l.drop(d)
 		return
 	}
 	l.q = append(l.q, d)
 	l.bytes += d.size
+	l.traced += d.trace
 	l.queued++
 	if l.worker == nil {
 		l.start()
@@ -142,7 +168,7 @@ func (l *lane) work(w *worker) {
 		l.q[0] = delivery{}
 		l.q = l.q[1:]
 		l.bytes -= d.size
-		w.busy, w.deadline = true, time.Now().Add(d.bound)
+		w.busy, w.deadline, w.trace = true, time.Now().Add(d.bound), d.trace
 		l.mu.Unlock()
 		if w.timer == nil {
 			w.timer = time.AfterFunc(d.bound, func() { l.stall(w) })
@@ -169,6 +195,8 @@ func (l *lane) work(w *worker) {
 // held.
 func (l *lane) finish(w *worker) (abandoned bool) {
 	w.busy = false
+	l.traced -= w.trace
+	w.trace = 0
 	if w.abandoned {
 		w.abandoned = false
 		l.b.add(catObservation, -1)
@@ -189,6 +217,8 @@ func (l *lane) stall(w *worker) {
 		return // a delivery that ended, or a timer of an earlier one
 	}
 	w.abandoned = true
+	l.traced -= w.trace
+	w.trace = 0
 	l.b.add(catObservation, 1)
 	l.advance(1)
 	l.worker = nil
@@ -201,6 +231,7 @@ func (l *lane) stall(w *worker) {
 	}
 	for _, d := range l.q {
 		l.drop(d)
+		l.traced -= d.trace
 	}
 	l.advance(uint64(len(l.q)))
 	l.q, l.bytes = nil, 0
