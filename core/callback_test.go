@@ -73,6 +73,7 @@ func TestObserverThatDoesNotReturnNormally(t *testing.T) {
 			obs := &failingObserver{onStart: map[Protocol]bool{ProtocolModbus: true}, onDone: map[Protocol]bool{ProtocolS7: true}}
 			e := NewEngine(NewRegistry().MustRegister(a, b, c), EngineConfig{Parallel: parallel, Observer: obs})
 			rep, err := e.Scan(context.Background(), loopback)
+			flush(t, e)
 			if err != nil || len(rep.Results) != 3 {
 				t.Fatalf("Scan: %v, %d results; want all three", err, len(rep.Results))
 			}
@@ -125,6 +126,7 @@ func TestLoggerThatDoesNotReturnNormally(t *testing.T) {
 		}
 		e := NewEngine(NewRegistry().MustRegister(fps...), EngineConfig{Parallel: parallel, Logger: failingLogger{NopLogger()}})
 		rep, err := e.Scan(context.Background(), loopback)
+		flush(t, e)
 		if err != nil || len(rep.Results) != 2 {
 			t.Fatalf("parallel %v: %v, %d results", parallel, err, len(rep.Results))
 		}
@@ -165,7 +167,7 @@ func (o *reentrant) OnResult(r Result) {
 
 // L9: a callback may call the engine, which holds no lock while it calls.
 // L10: a callback may cancel the scan's context; the scan then ends with
-// the results it has.
+// the results it has once the cancellation arrives.
 func TestObserverCallsTheEngine(t *testing.T) {
 	a := &fakeFP{info: Info{Protocol: ProtocolModbus, Network: TCP, Priority: 1}, result: mod(ProtocolModbus, ConfidenceMedium)}
 	b := &fakeFP{info: Info{Protocol: ProtocolS7, Network: TCP, Priority: 2}, result: mod(ProtocolS7, ConfidenceMedium)}
@@ -173,6 +175,7 @@ func TestObserverCallsTheEngine(t *testing.T) {
 	e := NewEngine(NewRegistry().MustRegister(a, b), EngineConfig{Observer: obs})
 	obs.e = e
 	rep, err := e.Scan(context.Background(), loopback)
+	flush(t, e)
 	if err != nil || len(rep.Results) != 2 {
 		t.Fatalf("%v, %d results", err, len(rep.Results))
 	}
@@ -183,12 +186,17 @@ func TestObserverCallsTheEngine(t *testing.T) {
 		t.Errorf("S7 fingerprinter called %d times, want once by the scan and once from the callback", b.calls)
 	}
 
-	// The same observer cancels the scan after the first result.
+	// The same observer cancels the scan after the first result. OnResult
+	// is delivered on the engine's lane and no probe waits for it: the scan
+	// waits between probes (MinInterval) until the cancel arrives.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a.calls, b.calls = 0, 0
 	obs.cancel = cancel
+	e = NewEngine(NewRegistry().MustRegister(a, b), EngineConfig{Observer: obs, MinInterval: time.Hour})
+	obs.e = e
 	rep, err = e.Scan(ctx, loopback)
+	flush(t, e)
 	if err != nil || len(rep.Results) != 1 || rep.Results[0].Protocol != ProtocolModbus {
 		t.Fatalf("scan cancelled from OnResult: %v, results %v; want the first result only", err, rep.Results)
 	}

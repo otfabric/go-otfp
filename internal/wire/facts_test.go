@@ -43,6 +43,9 @@ func counts(t *testing.T, network core.Network, c net.Conn, detect func(s *Sessi
 	if _, err := e.Detect(context.Background(), core.Target{Host: "192.0.2.1", Port: 47808, Network: network}, core.ProtocolBACnet); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.Flush(context.Background()); err != nil { // the facts are delivered on the engine's lane
+		t.Fatal(err)
+	}
 	if len(got) == 0 || got[len(got)-1].Stage != core.ProbeFinished {
 		t.Fatalf("facts %+v", got)
 	}

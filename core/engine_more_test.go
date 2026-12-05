@@ -55,6 +55,7 @@ func TestEngineLogsAndInvalidDetect(t *testing.T) {
 	fp := &fakeFP{info: Info{Protocol: ProtocolModbus, Network: TCP}, result: NoMatch(ProtocolModbus)}
 	e := NewEngine(NewRegistry().MustRegister(fp), cfg)
 	_, _ = e.Scan(context.Background(), Target{Host: "h", Port: 1})
+	flush(t, e)
 	if !strings.Contains(buf.String(), "otfp: tcp://h:1 modbus") {
 		t.Fatalf("log: %q", buf.String())
 	}

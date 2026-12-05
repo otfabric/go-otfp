@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -125,7 +126,19 @@ func TestOptionsDialClosesConnWithError(t *testing.T) {
 func TestEngineOptionsCarryDialer(t *testing.T) {
 	d := Dialer(func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("x") })
 	e := NewEngine(NewRegistry(), EngineConfig{Dialer: d})
-	if e.options().Dialer == nil {
+	if e.options(Target{}).Dialer == nil {
 		t.Error("EngineConfig.Dialer not passed to the fingerprinters' Options")
+	}
+}
+
+func TestEngineOptionsLogger(t *testing.T) {
+	if l := NewEngine(NewRegistry(), EngineConfig{}).options(Target{}).Logger; l != nil {
+		t.Errorf("no Logger configured: Options.Logger %T", l)
+	}
+	if l := NewEngine(NewRegistry(), EngineConfig{Logger: NopLogger()}).options(Target{}).Logger; l != NopLogger() {
+		t.Errorf("NopLogger: Options.Logger %T, want it as it is (nothing to queue)", l)
+	}
+	if l, ok := NewEngine(NewRegistry(), EngineConfig{Logger: NewSlogLogger(slog.DiscardHandler)}).options(Target{}).Logger.(observedLogger); !ok || l.lane == nil {
+		t.Errorf("an application's Logger: Options.Logger %T, want it queued on the lane", l)
 	}
 }

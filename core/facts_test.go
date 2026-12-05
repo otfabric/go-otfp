@@ -92,6 +92,7 @@ func TestGoexitEndsOneProbeOnly(t *testing.T) {
 					case <-time.After(10 * time.Second):
 						t.Fatal("Scan did not return")
 					}
+					flush(t, e)
 					if len(rep.Results) != 3 {
 						t.Fatalf("%d results: %v", len(rep.Results), rep.Results)
 					}
@@ -142,6 +143,7 @@ func TestProbeFactsOfAScan(t *testing.T) {
 	if _, err := e.Scan(context.Background(), l.target()); err != nil {
 		t.Fatal(err)
 	}
+	flush(t, e)
 	skips := map[Protocol]SkipReason{}
 	for _, f := range fs.of(ProbeSkipped) {
 		skips[f.Protocol] = f.Skip
@@ -158,6 +160,7 @@ func TestProbeFactsOfAScan(t *testing.T) {
 	fs = &facts{}
 	e = NewEngine(NewRegistry().MustRegister(likely, other), EngineConfig{EarlyStop: true, OnProbe: fs.on})
 	_, _ = e.Scan(context.Background(), l.target())
+	flush(t, e)
 	if s := fs.of(ProbeSkipped); len(s) != 1 || s[0].Skip != SkipEarlyStop || s[0].Protocol != ProtocolS7 {
 		t.Errorf("early stop: %+v", fs.got)
 	}
@@ -168,6 +171,7 @@ func TestProbeFactsOfAScan(t *testing.T) {
 	late := &fakeFP{info: Info{Protocol: ProtocolS7, Network: TCP, Priority: 3}, result: mod(ProtocolS7, ConfidenceCertain)}
 	e = NewEngine(NewRegistry().MustRegister(fast, slow, late), EngineConfig{EarlyStop: true, Parallel: true, MaxConcurrency: 2, OnProbe: fs.on})
 	rep, _ := e.Scan(context.Background(), l.target())
+	flush(t, e)
 	if w := fs.of(ProbeWithdrawn); len(w) != 1 || w[0].Protocol != ProtocolMMS || w[0].DetectionID == "" || len(rep.Results) != 1 {
 		t.Errorf("withdrawn: %+v; results %v", fs.got, rep.Results)
 	}
@@ -179,6 +183,7 @@ func TestProbeFactsOfAScan(t *testing.T) {
 	closed := closedPort(t)
 	e = NewEngine(NewRegistry().MustRegister(wireFPs()...), EngineConfig{StopOnRefused: true, OnProbe: fs.on})
 	_, _ = e.Scan(context.Background(), closed)
+	flush(t, e)
 	if s := fs.of(ProbeSkipped); len(s) != 2 || s[0].Skip != SkipPortRefused {
 		t.Errorf("port refused: %+v", fs.got)
 	}
@@ -211,7 +216,7 @@ func TestProbeFactsOfACancelledScan(t *testing.T) {
 					}
 				}})
 			_, _ = e.Scan(ctx, loopback)
-			waitAbandoned(t, e) // facts after the context ended are not waited for by Scan
+			flush(t, e) // facts are delivered on the engine's lane, after Scan returned
 			if s := fs.of(ProbeSkipped); len(s) != 1 || s[0].Skip != SkipCancelled || s[0].Protocol != ProtocolS7 {
 				t.Errorf("parallel=%v sem=%d: %+v", parallel, sem, fs.got)
 			}
@@ -231,6 +236,7 @@ func TestProbeFactsOfACancelledScan(t *testing.T) {
 		}})
 	_, _ = e.Scan(ctx, loopback)
 	waitAbandoned(t, e)
+	flush(t, e)
 	if s := fs.of(ProbeSkipped); len(s) != 1 || s[0].Skip != SkipCancelled {
 		t.Errorf("semaphore: %+v", fs.got)
 	}

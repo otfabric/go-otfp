@@ -4,6 +4,9 @@ package core
 
 import (
 	"context"
+	"errors"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -101,13 +104,10 @@ func outlastsTheBound(t *testing.T) {
 	}
 }
 
-// The guards of the engine's helpers: facts with nothing to deliver,
-// All of an empty registry, and every method of the observed Logger.
+// The guards of the engine's helpers: All of an empty registry, and every
+// method of the observed Logger, which a panic in the application's Logger
+// does not reach.
 func TestHelperGuards(t *testing.T) {
-	e := NewEngine(NewRegistry(), EngineConfig{OnProbe: func(ProbeFact) {}})
-	if e.facts(context.Background(), nil) {
-		t.Error("facts of nothing waited")
-	}
 	if NewRegistry().All() != nil || (*Registry)(nil).All() != nil {
 		t.Error("All of an empty registry")
 	}
@@ -115,19 +115,18 @@ func TestHelperGuards(t *testing.T) {
 	if all := NewRegistry().MustRegister(fp).All(); len(all) != 1 || all[0] != fp {
 		t.Errorf("All: %v", all)
 	}
-	b := newBudget(1)
-	b.add(catNone, 1) // counts nothing
-	if counted(b) != 0 || b.count[catObservation] != 0 {
-		t.Error("catNone counted")
-	}
-	l := observedLogger{l: panicLogger{}, b: b}
-	l.Debugf("x")
-	l.Infof("x")
-	l.Warnf("x")
-	l.Errorf("x")
-	if n := b.failed.Load(); n != 4 {
-		t.Errorf("FailedObservations %d, want 4", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		b := newBudget(1)
+		l := observedLogger{l: panicLogger{}, lane: newLane(b, 8), bound: time.Second}
+		l.Debugf("x")
+		l.Infof("x")
+		l.Warnf("x")
+		l.Errorf("x")
+		synctest.Wait()
+		if n := b.failed.Load(); n != 4 {
+			t.Errorf("FailedObservations %d, want 4", n)
+		}
+	})
 }
 
 type panicLogger struct{}
@@ -141,4 +140,89 @@ func counted(b *budget) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.count[catProbe]
+}
+
+// The observation lane: past its capacity an observation is dropped and
+// counted (facts in DroppedFacts, the others in DroppedObservations); a
+// delivery that calls runtime.Goexit ends only its goroutine and the lane
+// goes on; Flush returns when its context ends before the queue is
+// delivered, and at once for an engine without a lane.
+func TestObservationLane(t *testing.T) {
+	t.Run("capacity", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := newBudget(4)
+			l := newLane(b, 2)
+			release := make(chan struct{})
+			l.add(delivery{call: func() { <-release }, bound: time.Hour})
+			synctest.Wait() // the first is running, the queue is empty
+			for range 2 {
+				l.add(delivery{call: func() {}, bound: time.Hour})
+			}
+			l.add(delivery{call: func() {}, bound: time.Hour, fact: true})
+			l.add(delivery{call: func() {}, bound: time.Hour})
+			if d, o := b.dropped.Load(), b.droppedObs.Load(); d != 1 || o != 1 {
+				t.Errorf("dropped %d facts and %d observations, want 1 and 1", d, o)
+			}
+			close(release)
+			synctest.Wait()
+			if err := l.flush(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+	})
+	t.Run("Goexit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := newBudget(4)
+			l := newLane(b, 8)
+			var ran atomic.Int64
+			l.add(delivery{call: func() { runtime.Goexit() }, bound: time.Hour})
+			l.add(delivery{call: func() { ran.Add(1) }, bound: time.Hour})
+			synctest.Wait()
+			if ran.Load() != 1 || b.failed.Load() != 1 {
+				t.Errorf("ran %d after a Goexit, failed %d; want 1 and 1", ran.Load(), b.failed.Load())
+			}
+			// A Goexit after the lane abandoned the delivery.
+			release := make(chan struct{})
+			l.add(delivery{call: func() { <-release; runtime.Goexit() }, bound: time.Second})
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if n := counted(b); n != 0 {
+				t.Errorf("counted %d probes", n)
+			}
+			b.mu.Lock()
+			n := b.count[catObservation]
+			b.mu.Unlock()
+			if n != 1 {
+				t.Errorf("%d abandoned observations, want 1", n)
+			}
+			close(release)
+			synctest.Wait()
+			b.mu.Lock()
+			n = b.count[catObservation]
+			b.mu.Unlock()
+			if n != 0 || b.failed.Load() != 2 {
+				t.Errorf("after it ended: %d abandoned, %d failed", n, b.failed.Load())
+			}
+		})
+	})
+	t.Run("Flush", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := NewEngine(NewRegistry(), EngineConfig{})
+			release := make(chan struct{})
+			e.lane.add(delivery{call: func() { <-release }, bound: time.Hour})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := e.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Flush = %v, want the context's error", err)
+			}
+			close(release)
+			if err := e.Flush(context.Background()); err != nil {
+				t.Errorf("Flush = %v", err)
+			}
+			var nilEngine *Engine
+			if nilEngine.Flush(ctx) != nil || (&Engine{}).Flush(ctx) != nil {
+				t.Error("Flush of a nil or zero Engine")
+			}
+		})
+	})
 }

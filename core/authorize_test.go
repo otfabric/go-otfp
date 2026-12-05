@@ -277,6 +277,7 @@ func TestDetectHonoursMaxIntrusiveness(t *testing.T) {
 	obs := &failingObserver{}
 	e := NewEngine(NewRegistry().MustRegister(fp), EngineConfig{MaxIntrusiveness: Passive, OnProbe: fs.on, Observer: obs})
 	r, err := e.Detect(context.Background(), l.target(), ProtocolSunSpec)
+	flush(t, e)
 	var re *RefusedError
 	if err != nil || !errors.As(r.Error, &re) || re.By != RefusedByIntrusiveness || !errors.Is(re.Err, errIntrusiveness) {
 		t.Fatalf("Detect: %v, %v", err, r.Error)

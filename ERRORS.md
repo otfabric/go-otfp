@@ -62,19 +62,24 @@ protocol and, where relevant, the address and operation.
     passive probes only.
   - `"read"` with the cause "no answer among 64 datagrams": a UDP round trip
     read 64 datagrams that were not its answer.
-  - `"observer"`, `"logger"`: a callback of the caller's `Observer`, or its
-    `Logger`, did not return normally; the cause names the method.
+  - `"observer"`: the audit gate, `Observer.OnStart`, did not return
+    normally, and the probe was not sent; the cause names the method. Since
+    v0.14.0 no other observer gives a probe an error (`OnResult` and the
+    `Logger` only observe; since v0.15.0 no probe waits for them), and
+    `"logger"` no longer occurs.
   - `"detect"`: the fingerprinter itself did not return normally.
 
   A callback, a `Dialer` or a fingerprinter that called `runtime.Goexit`
   (since v0.11.0 the probe's goroutine is the engine's, and only it ends)
   has a cause that matches `ErrCallbackExited` with `errors.Is`; for
-  `"detect"` the cause names the fingerprinter, or a `Dialer` or `Logger` it
-  called.
+  `"detect"` the cause names the fingerprinter, or a `Dialer` it called (a
+  `Logger` a fingerprinter calls through `Options.Logger` only queues, since
+  v0.15.0).
 
   Since v0.12.0, when the probe's context ends while application code of the
   probe runs, the engine stops waiting for it: the operation names the step
-  (`"observer"`, `"logger"`, `"onprobe"`, `"detect"`) and the cause matches
+  (`"observer"` for the audit gate, `"detect"`; earlier releases also
+  `"logger"` and `"onprobe"`; a pending `Authorize` refuses instead) and the cause matches
   both `ErrAbandoned` and the context's error (`context.Canceled` or
   `context.DeadlineExceeded`) with `errors.Is`. What the abandoned code
   returns later is not reported.

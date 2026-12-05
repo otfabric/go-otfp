@@ -3,6 +3,74 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.15.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.14.1
+
+No probe or scan waits for an observer any more. `OnProbe` facts, `Observer.OnResult` and every `Logger` line, those a fingerprinter logs included, go through one bounded observation lane per engine. A full lane drops and counts. `Observer.OnStart` is now only the audit gate (otfabric/engineering policy 1.10, CONC-R01 and CONC-R02; ADR-0021 Decisions 3 and 4). This corrects v0.14.0, whose notes claimed more than the code did (see Correction to v0.14.0). No exported identifier is removed or changed; the additions are listed below. `otprobe` is unchanged and still built on go-otfp v0.14.0; it moves to this release in a release of its own.
+
+### Breaking
+
+- **Observations are not waited for.** `OnProbe`, `Observer.OnResult` and the `Logger` are called on a goroutine of the engine's observation lane, one at a time, in the order they happened. Before, the probe called them or waited for them. They can now arrive after `Scan` or `Detect` returned. Call `Engine.Flush(ctx)` before exiting, or before reading what an observer collected. A delivery still running after the target's per-operation timeout is abandoned and counted, and later deliveries run on a new goroutine, so they can overlap it. An observer must be safe for that.
+- **Observations can be dropped.** The lane holds `ObservationQueue` (1024) observations. Past that, or while `MaxAbandoned` observations are abandoned, an observation is dropped. A dropped fact counts in `DroppedFacts` (before, only at the budget's bound); a dropped log line or `OnResult` call counts in the new `DroppedObservations`.
+- **`Observer.OnStart` is only the audit gate.** It still runs on the probe's goroutine before the fingerprinter, the probe waits for it, and it fails closed. A probe it does not let through is now counted in `FailedGates`. Anyone who used `OnStart` as a progress or debug observer has a gate: a slow or failing progress line holds or stops the probe. Use `OnProbe` (`ProbeStarted`, `ProbeFinished`) for progress. The godoc of `Observer` and `EngineConfig`, the README ("Which hook for what") and OBSERVABILITY.md say which hook serves which purpose.
+- **A fingerprinter's log lines are formatted before the application's `Logger` sees them.** `Options.Logger`, which the engine gives each fingerprinter, formats the line on the fingerprinter's goroutine and queues it. The application's `Logger` receives it as `Debugf("%s", line)` (or `Infof`, `Warnf`, `Errorf`), not with the fingerprinter's format and arguments. The engine's own result line keeps its format. With `NopLogger()`, `Options.Logger` is that `NopLogger` and nothing is formatted.
+- **`OnProbe` no longer affects a probe.** Before, the probe waited for each fact up to one per-operation timeout. When the probe's context ended while `ProbeStarted` was delivered, the probe was not sent. Now `ProbeStarted` is queued and the fingerprinter is called at once. A panic or `runtime.Goexit` in `OnProbe` now counts in `FailedObservations` (before, it was ignored).
+- **A cancellation from an observer is not synchronous.** A callback that cancels the scan's context from `OnResult` ends the scan at the scan's next check of its context, not necessarily before the next probe; one with `MinInterval` set ends it in the wait.
+
+### Added
+
+- `core.Engine.Flush(ctx)`: waits until the observations queued before it were delivered, abandoned at their bound or dropped, or until ctx ends. A nil or zero `Engine` returns nil.
+- `core.ObservationQueue`.
+- `core.EngineStats.DroppedObservations` and `core.EngineStats.FailedGates`.
+
+### Fixed
+
+- **A `Logger` inside a fingerprinter ran on the probe's goroutine.** A `Logger` that blocked or called `runtime.Goexit` where a fingerprinter logged (every built-in session logs each exchange) held or ended the probe. A match became an error, the early stop was lost, the next fingerprinter was sent and `Report.Best` changed. A blocked one took a unit of the probes' budget, so at `MaxAbandoned` it refused probes of other targets. Now the line is queued: the fingerprinter goes on at once, and the probes' budget is not touched.
+- **A blocked observer changed which probes a scan sent.** Under a deadline, an `OnResult`, an engine `Logger` line or an `OnProbe` fact that blocked held the probe's goroutine, and in a parallel scan its `MaxConcurrency` slot, until the context ended. Later probes then never ran. Now no probe waits for an observation.
+- **`OnResult` and the engine's `Logger` line had no budget.** v0.14.0 abandoned them without counting them against the observations' `MaxAbandoned`, so repeated blocked calls were unbounded. Now every observation is a delivery of the lane. While `MaxAbandoned` of them are abandoned, the rest are dropped and counted.
+- **The `Logger` line for a recovered error-method panic was waited for.** The probe's decision step waited up to one timeout for it. It is now queued on the lane.
+
+### Correction to v0.14.0
+
+The notes of v0.14.0 and the documentation of v0.14.0 and v0.14.1 claimed more than the code did:
+
+- The v0.14.0 summary said that "observation callbacks no longer change what a scan reports or sends". A `Logger` that a fingerprinter called was a step of its probe: one that blocked or called `runtime.Goexit` there changed the result, the early stop, the probes sent and `Report.Best`. An `OnResult`, engine `Logger` line or `OnProbe` fact that blocked under a deadline cost later probes. Since v0.15.0 it is true.
+- Breaking, "`Observer.OnResult` and the `Logger` only observe", held for a panic or `runtime.Goexit` in the engine's own calls. It did not hold for a call that blocked under a deadline, nor for a `Logger` inside a fingerprinter. Since v0.15.0 it holds for both.
+- Breaking, "Observations have a budget of their own … at its bound facts are dropped and counted, and no probe is refused", held for `OnProbe`. `OnResult` and the engine's `Logger` line were not counted against any budget, so their abandoned calls were unbounded. A `Logger` inside a fingerprinter used the probes' budget. Since v0.15.0 every observation is on the lane, within the observations' budget.
+- Fixed, "an `OnResult` or `Logger` that panics, calls `runtime.Goexit` or blocks changes neither a result, the early stop, the probes sent nor `Report.Best`", was false for one that blocked (the probes sent, `Report.Best`) and for the `Logger` a fingerprinter calls. Since v0.15.0 it is true.
+- `EngineConfig.OnProbe` said "It cannot change what the engine does, with one exception". Under a deadline a blocked fact delayed its probe, and later probes were cancelled. Since v0.15.0 no probe waits for a fact, and the exception is gone.
+- LIMITATIONS.md documented the `Logger` inside a fingerprinter as a step of the probe. That was a defect, not a limitation, and it is fixed.
+
+### Documentation
+
+- README: "Which hook for what". OBSERVABILITY.md: the hooks by purpose, the observation lane, `Flush`, `DroppedObservations` and `FailedGates`. API.md, ARCHITECTURE.md (observation lane), ERRORS.md (operation `observer` is the gate only), SECURITY.md and the godoc of `Observer`, `Logger`, `EngineConfig`, `EngineStats` and `Engine.Flush`.
+- LIMITATIONS.md: observations arrive later and can be dropped; a fingerprinter's lines are formatted when logged; no drain of abandoned calls (only observations have `Flush`); the session hook can exceed `MaxAbandoned` by one per open session.
+- TESTING.md: rows C1, C5, C6, C8, C10 and C11. C6 covers the observations' category. C8 has a deadline case and a `Logger` inside a fingerprinter. C5 no longer claims a capacity that a fingerprinter's `Logger` took.
+- `examples/observe` reports progress with `OnProbe` and calls `Flush`.
+
+### Tests
+
+- `core/lane_test.go` (testing/synctest; each fails on v0.14.0):
+  - `TestLoggerInAFingerprinterOnlyObserves`: a `Logger` that calls `runtime.Goexit` or blocks on a fingerprinter's exchange line, sequential and parallel. The match, the early stop, the probes sent and `Report.Best` are unchanged, and the probes' budget is not used.
+  - `TestBlockedLoggerInAFingerprinterRefusesNoOtherTarget`: at `MaxAbandoned` 1, such a `Logger` for one target refuses no probe of another.
+  - `TestBlockedObserverDoesNotCancelLaterProbes`: under a deadline, a blocked `OnResult` (sequential, and parallel at `MaxConcurrency` 1), engine `Logger` line or `OnProbe` fact does not cost the next probe its match.
+  - `TestAbandonedObservationsStayBounded`: eight blocked `OnResult` calls or `Logger` lines leave exactly `MaxAbandoned` (2) abandoned and six dropped.
+- `core`:
+  - `TestObservationLane` (capacity, Goexit before and after abandonment, `Flush`).
+  - `TestEngineOptionsLogger`.
+  - `TestHelperGuards` now covers the queued `Logger` a fingerprinter gets.
+  - `TestOnStartIsAnAuditGate` asserts `FailedGates`.
+  - `TestC01BlockingCallbackEndsAtTheContext`: an observer that blocks is not waited for; `Detect` returns its match at once.
+  - The tests that read what an observer collected call `Flush` first. `TestObserverCallsTheEngine` (L10) cancels from `OnResult` under `MinInterval`.
+
+### Consumers
+
+- `otprobe` (cmd/otprobe, go-otfp v0.14.0) is unchanged here. Its `--debug` flag writes the start line from `Observer.OnStart`, so that line is a gate, and the result line from `OnResult`. It moves to v0.15.0 in a release of its own. That release writes both lines from `OnProbe` and calls `Flush` before it exits. No other module in the organisation depends on go-otfp: a code search of the organisation's `go.mod` files on 2026-12-05 finds only this repository's two modules and review probes, which are not consumers.
+
+---
+
 ## v0.14.1
 
 **Date:** 2026-12-05
