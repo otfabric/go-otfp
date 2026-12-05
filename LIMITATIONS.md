@@ -100,7 +100,8 @@ What the application can decide and observe, and where that ends
   when no output is wanted.
 - **No drain of abandoned calls.** The engine has no `Close`. `Flush`
   waits for observations; abandoned probes, decisions and observations
-  are known only through `Stats().Abandoned` until they return.
+  are known only through `Stats().Abandoned` until they return, and
+  afterwards through `AbandonedTotal`.
 - **`MaxAbandoned` is checked when a probe starts.** A unit is taken when a
   call is abandoned, so calls that were running when a category filled can
   still be abandoned: the count can exceed the bound by the number of

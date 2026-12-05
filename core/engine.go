@@ -990,7 +990,11 @@ func (e *Engine) stopAfter(r Result, target Target) (stop bool, refine Protocol,
 // engine's (decideStop). stopAfter inspects the result's error, whose
 // methods may be the application's: a panic in one counts as no stop,
 // leaves the result as it is, and is counted (EngineStats.RecoveredPanics)
-// and reported to the Logger with its stack, instead of ending the process.
+// and queued for the Logger with its stack, instead of ending the process.
+// The panic value is rendered on the observation lane, inside its
+// containment, so that a value whose Error panics in turn ends nothing
+// either (since v0.17.0; v0.15.0 and v0.16.0 rendered it here and ended
+// the process).
 func (e *Engine) stopAfterGuarded(ctx context.Context, r Result, target Target) (stop bool, refine Protocol, why SkipReason) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -1010,9 +1014,12 @@ func (e *Engine) reportPanic(target Target, p Protocol, v any, stack []byte) {
 	if l == nil {
 		return
 	}
-	msg := toString(v)
+	// The panic value is rendered on the lane, inside its containment: its
+	// Error method is the application's and may panic in turn, which on
+	// the probe's goroutine, in the middle of a recovery, would end the
+	// process.
 	e.lane.add(delivery{call: func() {
-		l.Errorf("otfp: %s: a method of the probe's error panicked, the probe's result is kept: %s\n%s", p.Slug(), msg, stack)
+		l.Errorf("otfp: %s: a method of the probe's error panicked, the probe's result is kept: %s\n%s", p.Slug(), toString(v), stack)
 	}, bound: e.observationBound(target), size: len(stack)})
 }
 
