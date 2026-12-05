@@ -3,9 +3,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,6 +157,7 @@ func TestAFailingObserverKeepsTheOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
+	_ = e.Flush(context.Background()) // the observations are delivered after Scan
 	if len(report.Results) != 1 || !report.Results[0].Matched || report.Results[0].Error != nil {
 		t.Fatalf("results = %+v, want the match", report.Results)
 	}
@@ -190,5 +194,42 @@ func TestTheProbeBoundIsATimeout(t *testing.T) {
 	}
 	if got := errorKind(r.Error); got != "timeout" {
 		t.Errorf("JSON kind = %q, want timeout", got)
+	}
+}
+
+// panicOnProbeLine is a stderr that panics on the --debug start line.
+type panicOnProbeLine struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *panicOnProbeLine) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("probe ")) {
+		panic("stderr")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+// TestDebugLinesOnlyObserve: the --debug lines are observations. A start
+// line that fails does not stop its probe: the match stands and the exit
+// code is 0, not 10 (internal). And the lines that work reach stderr
+// before otprobe returns.
+func TestDebugLinesOnlyObserve(t *testing.T) {
+	target := addr(modbus(t))
+	var failing panicOnProbeLine
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"detect", target, "--protocol", "modbus", "--debug"}, &out, &failing); code != exitOK {
+		t.Fatalf("exit %d with a failing --debug start line, want %d\nstdout: %s\nstderr: %s", code, exitOK, out.String(), failing.buf.String())
+	}
+	code, stdout, stderr := exec("detect", target, "--protocol", "modbus", "--debug")
+	if code != exitOK {
+		t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, exitOK, stdout, stderr)
+	}
+	for _, want := range []string{"probe modbus tcp://" + target, "  -> modbus matched"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr has no %q:\n%s", want, stderr)
+		}
 	}
 }

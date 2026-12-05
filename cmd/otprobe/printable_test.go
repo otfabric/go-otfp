@@ -109,12 +109,17 @@ func TestTextAndTableOutputAreTerminalText(t *testing.T) {
 		}
 	}
 	var dbg bytes.Buffer
-	o := debugObserver{&dbg}
-	o.OnStart(core.ProtocolModbus, target)
-	o.OnResult(res)
+	d := debugFacts{&dbg}
+	d.fact(core.ProbeFact{Stage: core.ProbeStarted, Target: target, Protocol: core.ProtocolModbus})
+	d.fact(core.ProbeFact{Stage: core.ProbeFinished, Target: target, Protocol: core.ProtocolModbus, Err: errors.New("bad" + nonText)})
+	d.fact(core.ProbeFact{Stage: core.ProbeSkipped, Target: target, Protocol: core.ProtocolS7})
+	d.fact(core.ProbeFact{Stage: core.ProbeFinished, Target: target, Protocol: core.ProtocolS7})
 	checkTerminalText(t, dbg.String())
-	if strings.Count(dbg.String(), "\n") != 2 {
-		t.Errorf("--debug: want two lines, got\n%s", dbg.String())
+	if !strings.Contains(dbg.String(), "  -> s7comm no match (") {
+		t.Errorf("--debug: no line for a probe that did not match:\n%s", dbg.String())
+	}
+	if strings.Count(dbg.String(), "\n") != 3 {
+		t.Errorf("--debug: want three lines (a skipped probe writes none), got\n%s", dbg.String())
 	}
 }
 

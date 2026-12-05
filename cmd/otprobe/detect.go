@@ -152,6 +152,9 @@ func runDetect(parent context.Context, f detectFlags, arg string, stdout, stderr
 
 	engine := core.NewEngine(registry(f), cfg)
 	scans, err := scanAll(ctx, engine, targets, sweep, cfg.MinInterval)
+	if f.debug {
+		flushDebug(engine)
+	}
 	if err != nil {
 		return err
 	}
@@ -428,7 +431,10 @@ func engineConfig(f detectFlags, sweep bool, stderr io.Writer) (core.EngineConfi
 	cfg.Dialer = dial
 	if f.debug {
 		cfg.Logger = core.NewSlogLogger(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		cfg.Observer = debugObserver{stderr}
+		// Progress lines are observations (OnProbe), not the audit gate
+		// (Observer.OnStart): no probe waits for them, and one that fails
+		// changes no result.
+		cfg.OnProbe = debugFacts{stderr}.fact
 	}
 	return cfg, nil
 }
@@ -479,10 +485,11 @@ func outcome(scans []scan) int {
 // resultKind classifies the error of one probe result by the library's
 // typed errors: a dial or I/O failure (refused, unreachable, reset, TLS
 // handshake) is transport, a deadline is timeout, and a fingerprinter or
-// the debug observer's OnStart that failed by itself (the engine reports a
-// panic as a DetectError of op "detect" or "observer") is internal. Since
-// go-otfp v0.14.0 a failing OnResult or Logger is no probe's result: it is
-// counted, and the result stands. A probe that the scan's context or the
+// an Observer.OnStart that failed by itself (the engine reports a panic as
+// a DetectError of op "detect" or "observer") is internal. otprobe sets no
+// Observer since it moved to go-otfp v0.15.0: its --debug lines are
+// OnProbe facts. A failing observation or Logger is no probe's result: it
+// is counted, and the result stands. A probe that the scan's context or the
 // engine's per-probe bound (EngineConfig.ProbeTimeout) ended, one the
 // engine stopped waiting for (core.ErrAbandoned) or did not start (a
 // DetectError of the context's error), is a timeout when a deadline ended
@@ -533,12 +540,36 @@ func hasPort(s string) bool {
 	return strings.Count(s, ":") == 1
 }
 
-type debugObserver struct{ w io.Writer }
+// debugFacts writes the --debug progress lines: one when a probe starts and
+// one when it ends. The engine delivers them on its observation lane, in
+// order, and no probe waits for them.
+type debugFacts struct{ w io.Writer }
 
-func (d debugObserver) OnStart(p core.Protocol, t core.Target) {
-	fmt.Fprintf(d.w, "probe %s %s\n", p.Slug(), printable(t.String()))
+func (d debugFacts) fact(f core.ProbeFact) {
+	switch f.Stage {
+	case core.ProbeStarted:
+		fmt.Fprintf(d.w, "probe %s %s\n", f.Protocol.Slug(), printable(f.Target.String()))
+	case core.ProbeFinished:
+		state := "no match"
+		switch {
+		case f.Matched:
+			state = fmt.Sprintf("matched %.2f", f.Confidence)
+		case f.Err != nil:
+			state = "error: " + f.Err.Error()
+		}
+		fmt.Fprintf(d.w, "  -> %s %s (%s, %d octets sent, %d received)\n", f.Protocol.Slug(), printable(state),
+			f.Duration.Round(time.Millisecond), f.Counts.Written, f.Counts.Read)
+	}
 }
 
-func (d debugObserver) OnResult(r core.Result) {
-	fmt.Fprintf(d.w, "  -> %s (%s)\n", printable(r.String()), r.Duration.Round(time.Millisecond))
+// debugFlushBound is how long otprobe waits for the --debug lines still
+// queued when the scans end.
+const debugFlushBound = 2 * time.Second
+
+// flushDebug lets the --debug lines the engine queued reach stderr before
+// the results are written, within debugFlushBound.
+func flushDebug(engine *core.Engine) {
+	ctx, cancel := context.WithTimeout(context.Background(), debugFlushBound)
+	defer cancel()
+	_ = engine.Flush(ctx) // a line not written in time is not worth more waiting
 }
