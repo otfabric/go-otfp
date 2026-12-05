@@ -3,6 +3,30 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.16.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.16.0
+
+`otprobe` is built on go-otfp v0.16.0 (was v0.15.0). The library is unchanged.
+
+The otprobe binaries attached to the v0.15.1 and v0.16.0 releases were built on go-otfp v0.15.0; those of v0.16.1 are built on v0.16.0.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.16.0. For `otprobe` users:
+  - **`--debug` shows at most 256 octets of each probe and response.** A line of the library's debug log shows the first 256 octets of a probe or a response in hexadecimal and the length of a longer one. Before, it showed all of them. Its handler is at debug level, so every line is still written.
+
+### Documentation
+
+- `cmd/otprobe/docs/cli.md`: what a `--debug` line shows of a probe and a response.
+
+### Tests
+
+- `cmd/otprobe`: `TestDebugShowsAtMost256OctetsOfAResponse`: an OPC UA server that answers with 1016 octets gives a `--debug` line with the first 256 and the length, and no line longer than 2048 octets. It fails on v0.15.1 (a line of 3321 octets).
+
+---
+
 ## v0.16.0
 
 **Date:** 2026-12-05

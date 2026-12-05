@@ -559,7 +559,9 @@ $ echo $?
 
 `--debug` logs each probe and its outcome to stderr as it runs: a line when
 a probe starts, one when it ends (with the octets it sent and received),
-and the library's debug log. The lines only observe: a probe never waits
+and the library's debug log. A line of the library's debug log shows at
+most 256 octets of a probe or a response in hexadecimal, and the length
+of a longer one. The lines only observe: a probe never waits
 for them, and one that cannot be written changes no result. otprobe waits
 at most two seconds for the lines still queued before it writes the
 result.

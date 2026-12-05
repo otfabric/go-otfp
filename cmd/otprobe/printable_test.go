@@ -145,3 +145,28 @@ func TestDetectPrintsEndpointTextAsText(t *testing.T) {
 		}
 	}
 }
+
+// A --debug line shows at most 256 octets of a response, and how many
+// there are (go-otfp v0.16.0). It fails on v0.15.1, which showed them all.
+func TestDebugShowsAtMost256OctetsOfAResponse(t *testing.T) {
+	reason := strings.Repeat("x", 1000)
+	body := binary.LittleEndian.AppendUint32(nil, 0x80830000)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(reason)))
+	body = append(body, reason...)
+	frame := append([]byte("ERRF\x00\x00\x00\x00"), body...)
+	binary.LittleEndian.PutUint32(frame[4:], uint32(len(frame)))
+	srv := testsrv.TCP(t, testsrv.Script(frame, frame))
+	code, out, errw := exec("detect", addr(srv), "--protocol", "opcua", "--debug")
+	if code != exitOK {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errw)
+	}
+	want := "... (1016 octets)"
+	if !strings.Contains(errw, want) {
+		t.Errorf("--debug: no %q in\n%s", want, errw)
+	}
+	for _, line := range strings.Split(errw, "\n") {
+		if len(line) > 2048 {
+			t.Errorf("--debug: a line of %d octets, want at most 2048", len(line))
+		}
+	}
+}
