@@ -205,6 +205,25 @@ func TestObservationLane(t *testing.T) {
 			}
 		})
 	})
+	t.Run("stale timer", func(t *testing.T) {
+		// A watchdog that fires after its delivery ended, or that was reset
+		// for a later delivery whose bound has not passed, abandons nothing.
+		b := newBudget(4)
+		l := newLane(b, 8)
+		for _, w := range []*worker{
+			{},
+			{busy: true, deadline: time.Now().Add(time.Hour)},
+			{busy: true, abandoned: true},
+		} {
+			l.stall(w)
+		}
+		b.mu.Lock()
+		n := b.count[catObservation]
+		b.mu.Unlock()
+		if n != 0 || l.done != 0 {
+			t.Errorf("a stale watchdog abandoned %d, advanced %d", n, l.done)
+		}
+	})
 	t.Run("Flush", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := NewEngine(NewRegistry(), EngineConfig{})
