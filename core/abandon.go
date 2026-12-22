@@ -44,7 +44,7 @@ var ErrCapacity = errors.New("too many abandoned calls of application code are s
 // application failures it contained.
 type EngineStats struct {
 	// Abandoned is the number of calls the engine stopped waiting for that
-	// have not returned yet, of both categories: probes, decisions
+	// have not returned yet, of every category: probes, decisions
 	// (Authorize) and the audit gate (Observer.OnStart), counted against
 	// MaxAbandoned for new probes, and the observations of
 	// AbandonedObservations. Each counts until its code returns or ends its
@@ -54,13 +54,17 @@ type EngineStats struct {
 	Abandoned int
 	// AbandonedObservations is the part of Abandoned that observes and
 	// decides nothing: deliveries of OnProbe, Observer.OnResult and the
-	// Logger that outlasted their bound. It has a budget of its own
-	// (MaxAbandoned): while it is full, observations are dropped and
-	// counted (DroppedFacts, DroppedObservations), and no probe is
-	// refused. Since v0.14.0.
+	// Logger that outlasted their bound. The deliveries of OnProbe have a
+	// budget of their own (MaxAbandoned, since v0.19.0), and those of
+	// Observer.OnResult and the Logger another: while one is full, its
+	// observations are dropped and counted (DroppedFacts,
+	// DroppedObservations), and no probe is refused. Since v0.14.0.
 	AbandonedObservations int
+	// AbandonedFacts is the part of AbandonedObservations that are
+	// deliveries of OnProbe. Since v0.19.0.
+	AbandonedFacts int
 	// AbandonedTotal counts every call that ever counted in Abandoned,
-	// both categories, the session hook's calls included: it only grows,
+	// every category, the session hook's calls included: it only grows,
 	// so a call abandoned and returned between two calls of Stats is still
 	// seen. Since v0.17.0.
 	AbandonedTotal uint64
@@ -70,11 +74,17 @@ type EngineStats struct {
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
-	// observations were at capacity: their budget (MaxAbandoned) full, or
-	// ObservationQueue observations waiting.
+	// facts were at capacity: their budget (MaxAbandoned) full, or
+	// ObservationQueue facts waiting (three quarters of it for the facts
+	// that decide nothing, see EngineConfig.OnProbe).
 	DroppedFacts uint64
+	// DroppedSecurityFacts is the part of DroppedFacts that belongs to the
+	// audit trail (see EngineConfig.OnProbe): only an OnProbe that does not
+	// keep up loses one, never the Logger, Observer.OnResult or the other
+	// facts. Since v0.19.0.
+	DroppedSecurityFacts uint64
 	// DroppedObservations counts the log lines and Observer.OnResult calls
-	// dropped for the same reasons, or past the lane's bound of log text
+	// dropped because their own lane or budget was full, or past the lane's bound of log text
 	// (since v0.16.0) or of exchanges (see ObservationQueue, since
 	// v0.18.0). Since v0.15.0.
 	DroppedObservations uint64
@@ -106,22 +116,26 @@ func (e *Engine) Stats() EngineStats {
 	}
 	b := e.budget
 	b.mu.Lock()
-	n, o := b.count[catProbe], b.count[catObservation]
-	tn, to := b.total[catProbe], b.total[catObservation]
+	n, f := b.count[catProbe], b.count[catFact]
+	o := b.count[catObservation] + f
+	tn, to := b.total[catProbe], b.total[catObservation]+b.total[catFact]
 	b.mu.Unlock()
-	return EngineStats{Abandoned: n + o, AbandonedObservations: o,
+	return EngineStats{Abandoned: n + o, AbandonedObservations: o, AbandonedFacts: f,
 		AbandonedTotal: tn + to, AbandonedObservationsTotal: to, RefusedAtCapacity: b.refused.Load(),
-		DroppedFacts: b.dropped.Load(), DroppedObservations: b.droppedObs.Load(), RecoveredPanics: b.panics.Load(),
+		DroppedFacts: b.dropped.Load(), DroppedSecurityFacts: b.droppedAudit.Load(), DroppedObservations: b.droppedObs.Load(), RecoveredPanics: b.panics.Load(),
 		ExitedErrorMethods: b.exited.Load(), FailedObservations: b.failed.Load(), FailedGates: b.gates.Load()}
 }
 
-// category is what an abandoned call counts as. Observations have a budget
-// of their own, so that an observer that blocks never refuses a probe.
+// category is what an abandoned call counts as. Observations have budgets
+// of their own, so that an observer that blocks never refuses a probe, and
+// the probe facts one apart, so that a Logger or an OnResult that blocks
+// never drops a fact.
 type category uint8
 
 const (
 	catProbe       category = iota // probes, decisions and the audit gate
-	catObservation                 // OnProbe, Observer.OnResult, the Logger
+	catObservation                 // Observer.OnResult, the Logger
+	catFact                        // OnProbe
 	categories
 
 	// catNone is a step of library code that waits for a job of its own
@@ -140,7 +154,7 @@ type budget struct {
 	count [categories]int
 	total [categories]uint64 // every unit ever taken: count only grows here
 
-	refused, dropped, droppedObs, panics, exited, failed, gates atomic.Uint64
+	refused, dropped, droppedAudit, droppedObs, panics, exited, failed, gates atomic.Uint64
 }
 
 func newBudget(max int) *budget {

@@ -167,7 +167,7 @@ func TestObservationLane(t *testing.T) {
 			}
 			close(release)
 			synctest.Wait()
-			if err := l.flush(context.Background()); err != nil {
+			if err := l.flush(context.Background(), l.mark()); err != nil {
 				t.Error(err)
 			}
 		})
@@ -245,7 +245,7 @@ func TestObservationLane(t *testing.T) {
 				t.Errorf("queued %d holding %d octets, dropped %d; want 3, 10 and 1", queued, held, b.droppedObs.Load())
 			}
 			close(release)
-			err := l.flush(context.Background())
+			err := l.flush(context.Background(), l.mark())
 			l.mu.Lock()
 			held = l.bytes
 			l.mu.Unlock()

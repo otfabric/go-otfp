@@ -136,41 +136,47 @@ type EngineConfig struct {
 	// OnProbe, when set, receives the facts of every probe: skipped,
 	// refused, started, finished and withdrawn (ProbeFact), keyed by the
 	// scan and the attempt. It is the hook for progress and debug output.
-	// Facts are delivered in the order they happen on the engine's
-	// observation lane, a goroutine of the engine's own, one at a time,
-	// and no probe, scan or dispatcher waits for them: they may arrive
-	// after Scan returned (Engine.Flush waits for them). It changes
-	// nothing the engine does. The lane holds ObservationQueue
-	// observations; past that, or while the observations' budget
-	// (MaxAbandoned) is full, a fact is dropped and counted
-	// (EngineStats.DroppedFacts), and no probe is refused. A call that has
-	// not returned after the target's per-operation timeout
+	// Facts are delivered in the order they happen on a lane of their own
+	// (since v0.19.0), a goroutine of the engine's, one at a time, and no
+	// probe, scan or dispatcher waits for them: they may arrive after Scan
+	// returned (Engine.Flush waits for them), and at the same time as a
+	// call of the Logger or Observer.OnResult. It changes nothing the
+	// engine does. The lane holds ObservationQueue facts; past that, or
+	// while the facts' budget (MaxAbandoned) is full, a fact is dropped and
+	// counted (EngineStats.DroppedFacts), and no probe is refused. No other
+	// observation takes this room, and the facts that decide nothing take
+	// at most three quarters of it: ProbeWithdrawn, and ProbeSkipped for
+	// any reason but SkipIntrusiveness. The others are the audit trail,
+	// what the scan was allowed to send, refused and sent; one of them that
+	// is lost also counts in EngineStats.DroppedSecurityFacts. A call that
+	// has not returned after the target's per-operation timeout
 	// (Target.EffectiveTimeout) is abandoned: it keeps running and counts
-	// in EngineStats.AbandonedObservations, and later facts are delivered
-	// on a new goroutine and may overlap it. A panic or runtime.Goexit in
-	// it is counted (EngineStats.FailedObservations). Nil reports nothing
-	// and costs nothing. Since v0.15.0 (before, the probe waited for each
+	// in EngineStats.AbandonedFacts, and later facts are delivered on a new
+	// goroutine and may overlap it. A panic or runtime.Goexit in it is
+	// counted (EngineStats.FailedObservations). Nil reports nothing and
+	// costs nothing. Since v0.15.0 (before, the probe waited for each
 	// fact).
 	OnProbe func(ProbeFact)
 
 	// MaxAbandoned bounds the application code the engine stopped waiting
-	// for and that has not returned, in two categories, each with this
+	// for and that has not returned, in three categories, each with this
 	// bound. Probes: probes abandoned while the fingerprinter, a Dialer,
 	// Authorize, the audit gate (Observer.OnStart) or a method of the
 	// probe's error ran, decisions of Authorize, and the calls of a
 	// connection's method a built-in fingerprinter's session makes when
 	// the probe's context ends (Options.AfterFunc). Observations:
-	// deliveries of OnProbe, Observer.OnResult and the Logger on the
-	// observation lane that outlasted their bound. Each such call keeps
+	// deliveries of Observer.OnResult and the Logger on the observation
+	// lane that outlasted their bound. Facts: deliveries of OnProbe on its
+	// lane that did (since v0.19.0). Each such call keeps
 	// one unit of its category until its code returns or ends its
 	// goroutine, across scans: Go cannot stop it. While the probes'
 	// category is full, a new probe is refused at once without calling
 	// any application code (a *RefusedError by RefusedByCapacity,
-	// ErrCapacity); while the observations' category is full, observations
-	// are dropped and counted, and nothing is refused. The probes' count
+	// ErrCapacity); while the observations' or the facts' category is full,
+	// those are dropped and counted, and nothing is refused. The probes' count
 	// is checked when a probe starts, and calls that were running when it
 	// filled can still be abandoned, so it can exceed the bound by as
-	// many; the observations' count cannot exceed it. Zero or negative
+	// many; the counts of observations and facts cannot exceed it. Zero or negative
 	// means DefaultMaxAbandoned. Engine.Stats reports the counts.
 	MaxAbandoned int
 
@@ -221,7 +227,8 @@ type Engine struct {
 	registry *Registry
 	config   EngineConfig
 	budget   *budget // the abandoned calls of every scan (MaxAbandoned)
-	lane     *lane   // the observations of every scan
+	lane     *lane   // the log lines and results of every scan
+	facts    *lane   // the probe facts of every scan (OnProbe)
 }
 
 // NewEngine returns an engine over registry. The engine keeps its own copy
@@ -235,7 +242,7 @@ func NewEngine(registry *Registry, config EngineConfig) *Engine {
 	config.Protocols = slices.Clone(config.Protocols)
 	config.Exclude = slices.Clone(config.Exclude)
 	b := newBudget(config.MaxAbandoned)
-	return &Engine{registry: registry, config: config, budget: b, lane: newLane(b, ObservationQueue)}
+	return &Engine{registry: registry, config: config, budget: b, lane: newLane(b, ObservationQueue), facts: newFactLane(b)}
 }
 
 // Config returns a copy of the engine's configuration: changing it,
@@ -623,7 +630,7 @@ func (a *attempt) abandon(ctx context.Context, target Target, scan string) Resul
 // atCapacity is the result of a probe the engine refuses because its
 // budget of abandoned probes and decisions is full: no application code is
 // called for it, OnResult and the Logger included; OnProbe gets its
-// ProbeRefused fact, unless the observation lane drops it.
+// ProbeRefused fact, unless the lane of facts drops it.
 func (a *attempt) atCapacity(ctx context.Context, target Target, scan string) Result {
 	err := &RefusedError{Protocol: a.protocol, Addr: target.Addr(), By: RefusedByCapacity, Err: ErrCapacity}
 	r := ErrorResult(a.protocol, err)
@@ -864,7 +871,7 @@ func (a *attempt) refuse(target Target, err error) {
 }
 
 // report queues the observations of the settled result on the engine's
-// lane, in order: the Logger's line, OnResult, and the ProbeFinished fact
+// lanes: the Logger's line and OnResult, in order, and the ProbeFinished fact
 // of a probe no decision refused, unless the scan has abandoned the probe
 // (abandon reports it then). It calls no application code and waits for
 // none: what an observer does changes nothing of the probe or the scan.

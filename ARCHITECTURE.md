@@ -54,16 +54,19 @@ it, sorts the results and picks the best.
   carries a meter: `Options.Dial` wraps each connection to count its
   octets, and `wire.Session` notes the anomalies it tolerates
   (`Options.Note`).
-- **Observation lane** (`core/lane.go`, since v0.15.0) — every
-  observation of an engine goes through one queue: the `OnProbe` facts,
-  `Observer.OnResult`, the engine's log lines and the lines a fingerprinter
-  logs through `Options.Logger` (formatted on the fingerprinter's
-  goroutine, then queued). A goroutine of the lane's own delivers them in
-  order while there are any; adding to the queue never waits. The queue
-  holds `ObservationQueue` observations, 1 MiB of log text and 32 MiB of
-  the exchanges of the results queued for `Observer.OnResult` and the one
-  being delivered; past that, or while the observations' budget is full,
-  an observation is dropped and counted. A
+- **Observation lanes** (`core/lane.go`, since v0.15.0) — every
+  observation of an engine goes through a queue: the `OnProbe` facts
+  through one of their own (since v0.19.0), and `Observer.OnResult`, the
+  engine's log lines and the lines a fingerprinter logs through
+  `Options.Logger` (formatted on the fingerprinter's goroutine, then
+  queued) through the other. A goroutine of each lane's own delivers its
+  observations in order while there are any; adding to a queue never
+  waits. Each queue holds `ObservationQueue` observations, that of lines
+  and results 1 MiB of log text and 32 MiB of the exchanges of the results
+  queued for `Observer.OnResult` and the one being delivered; past that,
+  or while the lane's budget is full, an observation is dropped and
+  counted. The facts of the audit trail keep a quarter of their queue
+  ([OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity)). A
   delivery that outlasts its bound (the target's per-operation timeout)
   is abandoned and counted, and the lane goes on with a new goroutine.
   `Engine.Flush` waits for what was queued before it. No probe, scan or
@@ -78,10 +81,10 @@ it, sorts the results and picks the best.
   `ErrAbandoned` error (a refusal for a pending decision) unless it was
   settled, and the abandoned goroutine reports nothing more. A budget per
   `Engine`, which outlives every scan, counts the abandoned calls until
-  they return, in two categories: probes and decisions, at whose bound
+  they return, in three categories: probes and decisions, at whose bound
   (`MaxAbandoned`) new probes are refused before any application code
-  runs; and observations, abandoned by the lane, at whose bound
-  observations are dropped. The registry calls each fingerprinter's
+  runs; and facts and other observations, abandoned by their lanes, at
+  whose bounds they are dropped. The registry calls each fingerprinter's
   `Info` once, at `Register`, with no lock held, and the engine goes by
   what it returned: neither the goroutine of `Scan` nor the goroutine a
   parallel scan starts for a probe calls application code. A probe runs
@@ -89,7 +92,7 @@ it, sorts the results and picks the best.
   fingerprinter up to the settled result; whether that result stops the
   scan (`stopAfter`, which calls the methods of its error); and the
   report, which only queues the log line, `OnResult` and the
-  `ProbeFinished` fact on the lane. A `runtime.Goexit` ends the phase it
+  `ProbeFinished` fact on their lanes. A `runtime.Goexit` ends the phase it
   happens in, and the probe resumes at the next one from a deferred call,
   so an error method that ends its goroutine changes neither the result
   nor the decision. No lock is held while application code runs.

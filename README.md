@@ -208,7 +208,8 @@ through a proxy or bind a source address ([SECURITY.md](SECURITY.md)). The full 
 | Record each probe before anything of it is sent (an audit gate that fails closed) | `Observer.OnStart` |
 | Decide whether a probe may be sent | `EngineConfig.Authorize` |
 
-The observers run on the engine's observation lane: no probe or scan
+The observers run on the engine's observation lanes, `OnProbe` on one of its
+own (it can overlap the others, since v0.19.0): no probe or scan
 waits for them, a full lane drops and counts, and they change no result
 (since v0.15.0). They can arrive after `Scan` returned; call
 `engine.Flush(ctx)` before exiting to let them through. `OnStart` and
@@ -293,7 +294,7 @@ Beyond unit tests, the suite hunts for bugs in four ways:
 - [ARCHITECTURE.md](ARCHITECTURE.md) — engine, sessions and the scoring path
 - [FINGERPRINTS.md](FINGERPRINTS.md) — per-protocol probes, bytes and confidence
 - [ERRORS.md](ERRORS.md) — the error taxonomy
-- [OBSERVABILITY.md](OBSERVABILITY.md) — the hooks, the observation lane, logging and tracing
+- [OBSERVABILITY.md](OBSERVABILITY.md) — the hooks, the observation lanes, logging and tracing
 - [INTEROPERABILITY.md](INTEROPERABILITY.md) — the reference servers and how they are pinned
 - [LIMITATIONS.md](LIMITATIONS.md) — what the probes do not cover
 - [cmd/otprobe/README.md](cmd/otprobe/README.md) — the CLI: commands, exit codes, JSON output

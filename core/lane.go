@@ -8,14 +8,22 @@ import (
 	"time"
 )
 
-// ObservationQueue is the number of observations an engine holds for
-// delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log
-// lines, results and probe facts. Past it, an observation is dropped and
-// counted. The lane also holds at most 1 MiB of log text, and at most 32
-// MiB of the exchanges (Result.Exchanges) of the results it holds for
-// Observer.OnResult; an observation past either is dropped and counted the
-// same way (text since v0.16.0, exchanges since v0.18.0). Since v0.15.0.
+// ObservationQueue is the number of observations each of an engine's two
+// lanes holds for delivery: one the probe facts (EngineConfig.OnProbe),
+// the other the log lines and results (Logger, Observer.OnResult). Past it,
+// an observation is dropped and counted. The facts that decide nothing
+// (see EngineConfig.OnProbe) take at most three quarters of the facts'
+// lane. The lane of log lines and results also holds at most 1 MiB of log
+// text, and at most 32 MiB of the exchanges (Result.Exchanges) of the
+// results it holds for Observer.OnResult; an observation past either is
+// dropped and counted the same way (text since v0.16.0, exchanges since
+// v0.18.0). Since v0.15.0; one lane held all of them before v0.19.0.
 const ObservationQueue = 1024
+
+// factReserve is the part of the facts' lane that only facts of the audit
+// trail (ProbeFact.audit) may take: the others are admitted while more than
+// it is free, so that no flood of them keeps out a decision.
+const factReserve = ObservationQueue / 4
 
 // observationText bounds the octets of log text an engine's lane holds:
 // the lines queued and not yet taken for delivery. Past it, a line is
@@ -30,8 +38,11 @@ const observationText = 1 << 20
 // observations' budget (MaxAbandoned) instead.
 const observationTrace = 32 << 20
 
-// lane delivers an engine's observations to the application, in the order
-// they were queued, on a goroutine of the lane's own: no probe, scan or
+// lane delivers observations of an engine to the application, in the order
+// they were queued, on a goroutine of the lane's own. An engine has two,
+// each with a budget category of its own: one for the probe facts and one
+// for log lines and results, so that a Logger or an OnResult that blocks,
+// or a flood of lines, neither delays a fact nor takes its room. No probe, scan or
 // dispatcher ever waits for one. It holds at most cap observations,
 // maxBytes octets of log text and maxTrace octets of exchanges; past
 // those, or while the observations' budget (MaxAbandoned) is full, an
@@ -44,7 +55,9 @@ const observationTrace = 32 << 20
 // has observations to deliver.
 type lane struct {
 	b        *budget
+	cat      category // of the deliveries it abandons
 	cap      int
+	reserve  int // of cap, for the facts of the audit trail
 	maxBytes int // of log text queued (observationText)
 	maxTrace int // of exchanges queued or being delivered (observationTrace)
 
@@ -64,6 +77,7 @@ type delivery struct {
 	call  func()
 	bound time.Duration
 	fact  bool // a ProbeFact: dropped facts count in DroppedFacts
+	audit bool // a fact of the audit trail: may take the lane's reserve, and counts in DroppedSecurityFacts
 	size  int  // octets of log text the delivery holds
 	trace int  // octets of exchanges the delivery holds (traceOctets)
 }
@@ -87,15 +101,24 @@ type worker struct {
 }
 
 func newLane(b *budget, capacity int) *lane {
-	return &lane{b: b, cap: capacity, maxBytes: observationText, maxTrace: observationTrace}
+	return &lane{b: b, cat: catObservation, cap: capacity, maxBytes: observationText, maxTrace: observationTrace}
+}
+
+// newFactLane returns the lane of an engine's probe facts.
+func newFactLane(b *budget) *lane {
+	return &lane{b: b, cat: catFact, cap: ObservationQueue, reserve: factReserve}
 }
 
 // add queues an observation, or drops and counts it. It never waits.
 func (l *lane) add(d delivery) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.q) >= l.cap || l.bytes+d.size > l.maxBytes || l.traced+d.trace > l.maxTrace ||
-		(l.worker == nil && !l.b.admit(catObservation)) {
+	room := l.cap
+	if !d.audit {
+		room -= l.reserve
+	}
+	if len(l.q) >= room || l.bytes+d.size > l.maxBytes || l.traced+d.trace > l.maxTrace ||
+		(l.worker == nil && !l.b.admit(l.cat)) {
 		l.drop(d)
 		return
 	}
@@ -112,6 +135,9 @@ func (l *lane) add(d delivery) {
 func (l *lane) drop(d delivery) {
 	if d.fact {
 		l.b.dropped.Add(1)
+		if d.audit {
+			l.b.droppedAudit.Add(1)
+		}
 	} else {
 		l.b.droppedObs.Add(1)
 	}
@@ -199,7 +225,7 @@ func (l *lane) finish(w *worker) (abandoned bool) {
 	w.trace = 0
 	if w.abandoned {
 		w.abandoned = false
-		l.b.add(catObservation, -1)
+		l.b.add(l.cat, -1)
 		return true
 	}
 	l.advance(1)
@@ -219,13 +245,13 @@ func (l *lane) stall(w *worker) {
 	w.abandoned = true
 	l.traced -= w.trace
 	w.trace = 0
-	l.b.add(catObservation, 1)
+	l.b.add(l.cat, 1)
 	l.advance(1)
 	l.worker = nil
 	if len(l.q) == 0 {
 		return
 	}
-	if l.b.admit(catObservation) {
+	if l.b.admit(l.cat) {
 		l.start()
 		return
 	}
@@ -237,11 +263,17 @@ func (l *lane) stall(w *worker) {
 	l.q, l.bytes = nil, 0
 }
 
-// flush waits until the observations queued before it have been
-// delivered, abandoned or dropped, or until ctx ends.
-func (l *lane) flush(ctx context.Context) error {
+// mark returns the number of observations accepted so far, for flush.
+func (l *lane) mark() uint64 {
 	l.mu.Lock()
-	target := l.queued
+	defer l.mu.Unlock()
+	return l.queued
+}
+
+// flush waits until the first target observations have been delivered,
+// abandoned or dropped, or until ctx ends.
+func (l *lane) flush(ctx context.Context, target uint64) error {
+	l.mu.Lock()
 	for l.done < target {
 		if l.wake == nil {
 			l.wake = make(chan struct{})
@@ -264,12 +296,16 @@ func (l *lane) flush(ctx context.Context) error {
 // EngineConfig.OnProbe) have been delivered, or abandoned at their bound,
 // or dropped, or until ctx ends, and then returns ctx's error. Each
 // delivery is waited for at most its bound (the target's per-operation
-// timeout), and the queue holds at most ObservationQueue observations, so
+// timeout), and each lane holds at most ObservationQueue observations, so
 // Flush returns in bounded time whatever ctx. Use it before exiting, to
 // let the observers see what the last scans did. Since v0.15.0.
 func (e *Engine) Flush(ctx context.Context) error {
 	if e == nil || e.lane == nil {
 		return nil
 	}
-	return e.lane.flush(ctx)
+	facts, others := e.facts.mark(), e.lane.mark()
+	if err := e.facts.flush(ctx, facts); err != nil {
+		return err
+	}
+	return e.lane.flush(ctx, others)
 }

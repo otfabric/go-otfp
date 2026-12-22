@@ -259,30 +259,35 @@ the bound; a pending `Authorize` refuses, `ErrLateDecision`), unless the
 result was already settled. Code still running is abandoned: it is not
 interrupted, nothing it returns later is reported, and it counts in
 `Stats().Abandoned` until it returns; `AbandonedTotal` keeps every such
-call for good (since v0.17.0). Abandoned calls are counted in two
+call for good (since v0.17.0). Abandoned calls are counted in three
 categories with a budget of `MaxAbandoned` each: probes and decisions, at
 whose bound new probes are refused at once, without calling any
-application code (`RefusedByCapacity`, `ErrCapacity`); and observations
-(`OnProbe`, `Observer.OnResult`, the `Logger`), which the engine does not
-wait for (since v0.15.0): the observation lane abandons one at the
-target's per-operation timeout, and at the observations' bound drops and
-counts them; nothing is refused for them. A probe whose context ended
+application code (`RefusedByCapacity`, `ErrCapacity`); the `OnProbe`
+facts (since v0.19.0); and the other observations (`Observer.OnResult`,
+the `Logger`). The engine waits for neither of the last two (since
+v0.15.0): their lane abandons one at the target's per-operation timeout,
+and at their bound drops and counts them; nothing is refused for them. A probe whose context ended
 before it started is not started.
 
-Observations go through one lane per engine (since v0.15.0): the
-`OnProbe` facts, `Observer.OnResult`, the engine's log lines and the lines
-a fingerprinter logs through `Options.Logger`, which formats them on its
+Observations go through two lanes per engine (one from v0.15.0 to
+v0.18.1): the `OnProbe` facts through one, and through the other
+`Observer.OnResult`, the engine's log lines and the lines a fingerprinter logs through `Options.Logger`, which formats them on its
 own goroutine, cuts them to 4096 octets and queues them (the
 application's `Logger` receives them as `"%s"` and the line; a
 `NewSlogLogger` line at a level its handler is not enabled for is not
-formatted, since v0.16.0). A goroutine of the lane's own delivers them in
-order, one at a time; adding never waits. The lane holds
-`ObservationQueue` observations, 1 MiB of log text and 32 MiB of the
+formatted, since v0.16.0). A goroutine of each lane's own delivers its
+observations in order, one at a time; adding never waits. `OnProbe` can run
+at the same time as `OnResult` or the `Logger`. A lane holds
+`ObservationQueue` observations, and that of lines and results 1 MiB of
+log text and 32 MiB of the
 exchanges (`Result.Exchanges`) of the results it holds for
 `Observer.OnResult`, the one being delivered included (since v0.18.0);
 past that, or while `MaxAbandoned`
 observations are abandoned, an observation is dropped and counted
-(`DroppedFacts`, `DroppedObservations`). The engine's line about a result
+(`DroppedFacts`, `DroppedObservations`). The facts of the audit trail
+(allowed, refused, finished) keep a quarter of their lane that other facts
+cannot take, and their losses also count in `DroppedSecurityFacts`
+([OBSERVABILITY.md](OBSERVABILITY.md#security-event-capacity)). The engine's line about a result
 holds only what `Result.String` shows. A delivery that panics or calls
 `runtime.Goexit` is counted (`FailedObservations`). Observations can
 arrive after `Scan` returned: `Engine.Flush(ctx)` waits until those
@@ -362,7 +367,7 @@ waiting. A refused probe sends nothing; its result's `Error` is a
 for what a decision grants.
 
 `OnProbe` receives the facts of every probe, keyed by `Scan` and
-`DetectionID`, on the observation lane; a panic or `runtime.Goexit` in it
+`DetectionID`, on a lane of their own (since v0.19.0); a panic or `runtime.Goexit` in it
 is counted, and unset it costs nothing. No probe waits for it (since
 v0.15.0), so facts may arrive after `Scan` returns. See [OBSERVABILITY.md](OBSERVABILITY.md#probe-facts).
 

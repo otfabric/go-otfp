@@ -26,8 +26,8 @@ const (
 	// ProbeStarted: the probe was allowed and is handed to the
 	// fingerprinter. Nothing is known to be sent yet.
 	ProbeStarted
-	// ProbeFinished: the engine settled the probe's result, queued after
-	// Observer.OnResult: the fingerprinter returned, or it was not called
+	// ProbeFinished: the engine settled the probe's result (it may be
+	// delivered before or after Observer.OnResult): the fingerprinter returned, or it was not called
 	// because the audit gate (Observer.OnStart) did not allow it, or it
 	// ended its goroutine. Counts says what the probe's connections
 	// carried.
@@ -221,9 +221,23 @@ func (c meteredConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// fact queues f for OnProbe, which is set, on the engine's observation
-// lane: it never waits for OnProbe (see EngineConfig.OnProbe).
+// audit reports whether f belongs to the audit trail of a scan: what it was
+// allowed to send, what a decision refused, and what it sent. The other
+// facts say why a probe the selection left out was not run, or that a
+// result is not in the Report.
+func (f ProbeFact) audit() bool {
+	switch f.Stage {
+	case ProbeSkipped:
+		return f.Skip == SkipIntrusiveness
+	case ProbeWithdrawn:
+		return false
+	}
+	return true
+}
+
+// fact queues f for OnProbe, which is set, on the engine's lane of facts:
+// it never waits for OnProbe (see EngineConfig.OnProbe).
 func (e *Engine) fact(f ProbeFact) {
 	on := e.config.OnProbe
-	e.lane.add(delivery{call: func() { on(f) }, bound: e.observationBound(f.Target), fact: true})
+	e.facts.add(delivery{call: func() { on(f) }, bound: e.observationBound(f.Target), fact: true, audit: f.audit()})
 }

@@ -44,7 +44,7 @@ DefaultTimeout is the per-operation timeout used when Target.Timeout is zero.
 const ObservationQueue = 1024
 ```
 
-ObservationQueue is the number of observations an engine holds for delivery (see EngineConfig.OnProbe, Observer.OnResult, Logger): log lines, results and probe facts. Past it, an observation is dropped and counted. The lane also holds at most 1 MiB of log text, and at most 32 MiB of the exchanges (Result.Exchanges) of the results it holds for Observer.OnResult; an observation past either is dropped and counted the same way (text since v0.16.0, exchanges since v0.18.0). Since v0.15.0.
+ObservationQueue is the number of observations each of an engine's two lanes holds for delivery: one the probe facts (EngineConfig.OnProbe), the other the log lines and results (Logger, Observer.OnResult). Past it, an observation is dropped and counted. The facts that decide nothing (see EngineConfig.OnProbe) take at most three quarters of the facts' lane. The lane of log lines and results also holds at most 1 MiB of log text, and at most 32 MiB of the exchanges (Result.Exchanges) of the results it holds for Observer.OnResult; an observation past either is dropped and counted the same way (text since v0.16.0, exchanges since v0.18.0). Since v0.15.0; one lane held all of them before v0.19.0.
 
 ```go
 const RefusedByCapacity = "capacity"
@@ -284,7 +284,8 @@ Dialer opens the connection of a fingerprinter to addr ("host:port") over networ
 type Engine struct {
 
 	// the abandoned calls of every scan (MaxAbandoned)
-	// the observations of every scan
+	// the log lines and results of every scan
+	// the probe facts of every scan (OnProbe)
 
 }
 ```
@@ -321,7 +322,7 @@ Detect runs one protocol's fingerprinter against target, over target.Network. It
 func (e *Engine) Flush(ctx context.Context) error
 ```
 
-Flush waits until the observations the engine queued before the call (log lines, Observer.OnResult calls and probe facts, see EngineConfig.OnProbe) have been delivered, or abandoned at their bound, or dropped, or until ctx ends, and then returns ctx's error. Each delivery is waited for at most its bound (the target's per-operation timeout), and the queue holds at most ObservationQueue observations, so Flush returns in bounded time whatever ctx. Use it before exiting, to let the observers see what the last scans did. Since v0.15.0.
+Flush waits until the observations the engine queued before the call (log lines, Observer.OnResult calls and probe facts, see EngineConfig.OnProbe) have been delivered, or abandoned at their bound, or dropped, or until ctx ends, and then returns ctx's error. Each delivery is waited for at most its bound (the target's per-operation timeout), and each lane holds at most ObservationQueue observations, so Flush returns in bounded time whatever ctx. Use it before exiting, to let the observers see what the last scans did. Since v0.15.0.
 
 #### func (Engine) Plan
 
@@ -428,41 +429,47 @@ type EngineConfig struct {
 	// OnProbe, when set, receives the facts of every probe: skipped,
 	// refused, started, finished and withdrawn (ProbeFact), keyed by the
 	// scan and the attempt. It is the hook for progress and debug output.
-	// Facts are delivered in the order they happen on the engine's
-	// observation lane, a goroutine of the engine's own, one at a time,
-	// and no probe, scan or dispatcher waits for them: they may arrive
-	// after Scan returned (Engine.Flush waits for them). It changes
-	// nothing the engine does. The lane holds ObservationQueue
-	// observations; past that, or while the observations' budget
-	// (MaxAbandoned) is full, a fact is dropped and counted
-	// (EngineStats.DroppedFacts), and no probe is refused. A call that has
-	// not returned after the target's per-operation timeout
+	// Facts are delivered in the order they happen on a lane of their own
+	// (since v0.19.0), a goroutine of the engine's, one at a time, and no
+	// probe, scan or dispatcher waits for them: they may arrive after Scan
+	// returned (Engine.Flush waits for them), and at the same time as a
+	// call of the Logger or Observer.OnResult. It changes nothing the
+	// engine does. The lane holds ObservationQueue facts; past that, or
+	// while the facts' budget (MaxAbandoned) is full, a fact is dropped and
+	// counted (EngineStats.DroppedFacts), and no probe is refused. No other
+	// observation takes this room, and the facts that decide nothing take
+	// at most three quarters of it: ProbeWithdrawn, and ProbeSkipped for
+	// any reason but SkipIntrusiveness. The others are the audit trail,
+	// what the scan was allowed to send, refused and sent; one of them that
+	// is lost also counts in EngineStats.DroppedSecurityFacts. A call that
+	// has not returned after the target's per-operation timeout
 	// (Target.EffectiveTimeout) is abandoned: it keeps running and counts
-	// in EngineStats.AbandonedObservations, and later facts are delivered
-	// on a new goroutine and may overlap it. A panic or runtime.Goexit in
-	// it is counted (EngineStats.FailedObservations). Nil reports nothing
-	// and costs nothing. Since v0.15.0 (before, the probe waited for each
+	// in EngineStats.AbandonedFacts, and later facts are delivered on a new
+	// goroutine and may overlap it. A panic or runtime.Goexit in it is
+	// counted (EngineStats.FailedObservations). Nil reports nothing and
+	// costs nothing. Since v0.15.0 (before, the probe waited for each
 	// fact).
 	OnProbe func(ProbeFact)
 
 	// MaxAbandoned bounds the application code the engine stopped waiting
-	// for and that has not returned, in two categories, each with this
+	// for and that has not returned, in three categories, each with this
 	// bound. Probes: probes abandoned while the fingerprinter, a Dialer,
 	// Authorize, the audit gate (Observer.OnStart) or a method of the
 	// probe's error ran, decisions of Authorize, and the calls of a
 	// connection's method a built-in fingerprinter's session makes when
 	// the probe's context ends (Options.AfterFunc). Observations:
-	// deliveries of OnProbe, Observer.OnResult and the Logger on the
-	// observation lane that outlasted their bound. Each such call keeps
+	// deliveries of Observer.OnResult and the Logger on the observation
+	// lane that outlasted their bound. Facts: deliveries of OnProbe on its
+	// lane that did (since v0.19.0). Each such call keeps
 	// one unit of its category until its code returns or ends its
 	// goroutine, across scans: Go cannot stop it. While the probes'
 	// category is full, a new probe is refused at once without calling
 	// any application code (a *RefusedError by RefusedByCapacity,
-	// ErrCapacity); while the observations' category is full, observations
-	// are dropped and counted, and nothing is refused. The probes' count
+	// ErrCapacity); while the observations' or the facts' category is full,
+	// those are dropped and counted, and nothing is refused. The probes' count
 	// is checked when a probe starts, and calls that were running when it
 	// filled can still be abandoned, so it can exceed the bound by as
-	// many; the observations' count cannot exceed it. Zero or negative
+	// many; the counts of observations and facts cannot exceed it. Zero or negative
 	// means DefaultMaxAbandoned. Engine.Stats reports the counts.
 	MaxAbandoned int
 
@@ -505,7 +512,7 @@ SafeEngineConfig returns a conservative configuration for production OT networks
 ```go
 type EngineStats struct {
 	// Abandoned is the number of calls the engine stopped waiting for that
-	// have not returned yet, of both categories: probes, decisions
+	// have not returned yet, of every category: probes, decisions
 	// (Authorize) and the audit gate (Observer.OnStart), counted against
 	// MaxAbandoned for new probes, and the observations of
 	// AbandonedObservations. Each counts until its code returns or ends its
@@ -515,13 +522,17 @@ type EngineStats struct {
 	Abandoned int
 	// AbandonedObservations is the part of Abandoned that observes and
 	// decides nothing: deliveries of OnProbe, Observer.OnResult and the
-	// Logger that outlasted their bound. It has a budget of its own
-	// (MaxAbandoned): while it is full, observations are dropped and
-	// counted (DroppedFacts, DroppedObservations), and no probe is
-	// refused. Since v0.14.0.
+	// Logger that outlasted their bound. The deliveries of OnProbe have a
+	// budget of their own (MaxAbandoned, since v0.19.0), and those of
+	// Observer.OnResult and the Logger another: while one is full, its
+	// observations are dropped and counted (DroppedFacts,
+	// DroppedObservations), and no probe is refused. Since v0.14.0.
 	AbandonedObservations int
+	// AbandonedFacts is the part of AbandonedObservations that are
+	// deliveries of OnProbe. Since v0.19.0.
+	AbandonedFacts int
 	// AbandonedTotal counts every call that ever counted in Abandoned,
-	// both categories, the session hook's calls included: it only grows,
+	// every category, the session hook's calls included: it only grows,
 	// so a call abandoned and returned between two calls of Stats is still
 	// seen. Since v0.17.0.
 	AbandonedTotal uint64
@@ -531,11 +542,17 @@ type EngineStats struct {
 	// RefusedAtCapacity counts the probes refused with ErrCapacity.
 	RefusedAtCapacity uint64
 	// DroppedFacts counts the ProbeFacts not given to OnProbe because the
-	// observations were at capacity: their budget (MaxAbandoned) full, or
-	// ObservationQueue observations waiting.
+	// facts were at capacity: their budget (MaxAbandoned) full, or
+	// ObservationQueue facts waiting (three quarters of it for the facts
+	// that decide nothing, see EngineConfig.OnProbe).
 	DroppedFacts uint64
+	// DroppedSecurityFacts is the part of DroppedFacts that belongs to the
+	// audit trail (see EngineConfig.OnProbe): only an OnProbe that does not
+	// keep up loses one, never the Logger, Observer.OnResult or the other
+	// facts. Since v0.19.0.
+	DroppedSecurityFacts uint64
 	// DroppedObservations counts the log lines and Observer.OnResult calls
-	// dropped for the same reasons, or past the lane's bound of log text
+	// dropped because their own lane or budget was full, or past the lane's bound of log text
 	// (since v0.16.0) or of exchanges (see ObservationQueue, since
 	// v0.18.0). Since v0.15.0.
 	DroppedObservations uint64
@@ -1059,8 +1076,8 @@ const (
 	// ProbeStarted: the probe was allowed and is handed to the
 	// fingerprinter. Nothing is known to be sent yet.
 	ProbeStarted
-	// ProbeFinished: the engine settled the probe's result, queued after
-	// Observer.OnResult: the fingerprinter returned, or it was not called
+	// ProbeFinished: the engine settled the probe's result (it may be
+	// delivered before or after Observer.OnResult): the fingerprinter returned, or it was not called
 	// because the audit gate (Observer.OnStart) did not allow it, or it
 	// ended its goroutine. Counts says what the probe's connections
 	// carried.
