@@ -84,7 +84,7 @@ What the application can decide and observe, and where that ends
   consider; `otprobe` has no flag for it yet.
 - **Observations arrive later, and may be dropped.** `OnProbe`,
   `Observer.OnResult` and the `Logger` are delivered on the engine's
-  observation lane (since v0.15.0): they can arrive after `Scan` returned,
+  observation lanes (since v0.15.0; the facts on their own since v0.19.0): they can arrive after `Scan` returned,
   and an observer that is slow for long enough loses observations, which
   are counted (`DroppedFacts`, `DroppedObservations`) and not repeated.
   With `Trace`, an `OnResult` call is also dropped while the lane holds

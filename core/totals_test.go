@@ -173,7 +173,7 @@ func TestPanicValueOfAnErrorMethodIsContained(t *testing.T) {
 }
 
 // Each kind of observation that panics or calls runtime.Goexit is counted,
-// and the lane delivers what follows in order.
+// and each lane delivers what follows in order.
 func TestLaneSurvivesFailingDeliveries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
@@ -204,13 +204,26 @@ func TestLaneSurvivesFailingDeliveries(t *testing.T) {
 		st := e.Stats()
 		mu.Lock()
 		defer mu.Unlock()
-		want := []string{"fact-" + fmt.Sprint(int(ProbeStarted)), "log:fp-line", "log:otfp:", "result", "fact-" + fmt.Sprint(int(ProbeFinished))}
-		if len(seen) != 3*len(want) {
-			t.Fatalf("delivered %d observations, want %d: %v", len(seen), 3*len(want), seen)
+		// Each lane keeps its order; there is none between the two.
+		var facts, others []string
+		for _, s := range seen {
+			if strings.HasPrefix(s, "fact-") {
+				facts = append(facts, s)
+			} else {
+				others = append(others, s)
+			}
 		}
-		for i, s := range seen {
-			if !strings.HasPrefix(s, want[i%len(want)]) {
-				t.Errorf("observation %d = %q, want prefix %q (order)", i, s, want[i%len(want)])
+		for _, lane := range []struct{ got, want []string }{
+			{facts, []string{fmt.Sprintf("fact-%d", ProbeStarted), fmt.Sprintf("fact-%d", ProbeFinished)}},
+			{others, []string{"log:fp-line", "log:otfp:", "result"}},
+		} {
+			if len(lane.got) != 3*len(lane.want) {
+				t.Fatalf("delivered %d observations, want %d: %v", len(lane.got), 3*len(lane.want), lane.got)
+			}
+			for i, s := range lane.got {
+				if !strings.HasPrefix(s, lane.want[i%len(lane.want)]) {
+					t.Errorf("observation %d = %q, want prefix %q (order)", i, s, lane.want[i%len(lane.want)])
+				}
 			}
 		}
 		// Per Detect: Started Goexit, Finished panic, OnResult Goexit, two Logger lines panic.

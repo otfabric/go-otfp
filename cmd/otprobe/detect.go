@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	otfp "github.com/otfabric/go-otfp"
@@ -430,11 +431,13 @@ func engineConfig(f detectFlags, sweep bool, stderr io.Writer) (core.EngineConfi
 	}
 	cfg.Dialer = dial
 	if f.debug {
-		cfg.Logger = core.NewSlogLogger(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		// The engine may call the Logger and OnProbe at the same time.
+		w := &lockedWriter{w: stderr}
+		cfg.Logger = core.NewSlogLogger(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		// Progress lines are observations (OnProbe), not the audit gate
 		// (Observer.OnStart): no probe waits for them, and one that fails
 		// changes no result.
-		cfg.OnProbe = debugFacts{stderr}.fact
+		cfg.OnProbe = debugFacts{w}.fact
 	}
 	return cfg, nil
 }
@@ -541,9 +544,22 @@ func hasPort(s string) bool {
 }
 
 // debugFacts writes the --debug progress lines: one when a probe starts and
-// one when it ends. The engine delivers them on its observation lane, in
-// order, and no probe waits for them.
+// one when it ends. The engine delivers them in order, on a lane of their
+// own, and no probe waits for them.
 type debugFacts struct{ w io.Writer }
+
+// lockedWriter writes one line at a time to w, for the --debug lines of the
+// Logger and of OnProbe, which the engine may call at the same time.
+type lockedWriter struct {
+	mu sync.Mutex // guards w
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
+}
 
 func (d debugFacts) fact(f core.ProbeFact) {
 	switch f.Stage {

@@ -3,6 +3,34 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.19.0
+
+**Date:** 2026-12-22
+**Previous release:** v0.18.1
+
+The probe facts (`EngineConfig.OnProbe`) have a lane and a budget of their own, so a `Logger` or an `Observer.OnResult` that blocks, or a flood of log lines, no longer delays or drops a refusal. The repository moves to otfabric/engineering policy 1.11, whose new rule OBS-R03 (security-event capacity) asks for it.
+
+### Breaking
+
+- **`OnProbe` can run at the same time as `Observer.OnResult` and the `Logger`, and there is no order between them.** Before: one lane delivered all three, one call at a time, in the order they happened. Now: the facts have a lane of their own. Who notices: programs whose `OnProbe` shares unsynchronized state, such as an `io.Writer`, with the `Logger` or `OnResult`, and programs that rely on `OnResult` coming before `ProbeFinished`. Migration: guard what they share with a mutex; join a result and its facts by `DetectionID`. The facts keep their order among themselves, and so do results and log lines.
+- **`MaxAbandoned` bounds the abandoned `OnProbe` calls apart from those of `OnResult` and the `Logger`.** Before: one budget for the three. Now: each has `MaxAbandoned`, so `EngineStats.AbandonedObservations`, still the sum, can reach twice that. Who notices: monitoring that compares it with `MaxAbandoned`. Migration: read `AbandonedFacts` too.
+- **Facts that decide nothing are dropped earlier.** Before: any fact was queued while the lane had room. Now: `ProbeWithdrawn`, and `ProbeSkipped` for any reason but `SkipIntrusiveness`, are dropped and counted once 768 of the lane's 1024 places are taken. Who notices: an `OnProbe` that falls that far behind.
+
+### Added
+
+- `EngineStats.DroppedSecurityFacts`: the facts of the audit trail (allowed, refused, finished) that were lost, the part of `DroppedFacts` that matters to an audit. `EngineStats.AbandonedFacts`: the abandoned `OnProbe` calls.
+
+### Fixed
+
+- A `Logger` or `OnResult` that did not return kept every fact waiting for the target's timeout per call, and after `MaxAbandoned` such calls the engine dropped every fact, refusals included, with no count that told a lost refusal from a lost skip. `TestBlockedLoggerDoesNotHoldRefusals`.
+- `otprobe --debug` writes its lines through a lock, for the first change above.
+
+### Documentation
+
+- OBSERVABILITY.md (The observation lanes, Security-event capacity), API.md, ARCHITECTURE.md, LIMITATIONS.md, README.md, TESTING.md (OBS-R03 tests); docs/api regenerated.
+
+---
+
 ## v0.18.1
 
 **Date:** 2026-12-05

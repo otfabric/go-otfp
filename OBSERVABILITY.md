@@ -5,7 +5,7 @@ each has one purpose:
 
 | Purpose | Hook | Waited for |
 |---|---|---|
-| Progress bars, debug output, metrics, an audit trail of what happened | `EngineConfig.OnProbe` (`ProbeStarted`, `ProbeFinished`, …) | no: the observation lane |
+| Progress bars, debug output, metrics, an audit trail of what happened | `EngineConfig.OnProbe` (`ProbeStarted`, `ProbeFinished`, …) | no: the lane of facts |
 | Each probe's result as the scan reports it | `Observer.OnResult` | no: the observation lane |
 | Diagnostic lines | `EngineConfig.Logger` | no: the observation lane |
 | An audit trail that must record each probe before anything of it is sent | `Observer.OnStart`, the audit gate | yes: it decides |
@@ -19,21 +19,24 @@ exception on purpose: it is a gate, and a probe it does not let through is
 not sent. An `OnStart` used for progress output is a gate all the same:
 use `OnProbe` for that.
 
-## The observation lane
+## The observation lanes
 
-Each `Engine` delivers its observations (`OnProbe` facts, `OnResult` calls,
-log lines, those a fingerprinter logs included) on a lane of its own
-(since v0.15.0): a queue, in the order the observations happened, and one
-goroutine that delivers them one at a time while there are any. No probe,
-scan or `MaxConcurrency` slot waits for it, so observations can arrive
+Each `Engine` delivers its observations on two lanes of its own: the
+`OnProbe` facts on one, and the `OnResult` calls and log lines, those a
+fingerprinter logs included, on the other (two since v0.19.0; one held
+them all since v0.15.0). A lane is a queue, in the order its observations
+happened, and one goroutine that delivers them one at a time while there
+are any. The two run at the same time: `OnProbe` can overlap `OnResult`
+and the `Logger`, and there is no order between them. No probe, scan or `MaxConcurrency` slot waits for it, so observations can arrive
 after `Scan` or `Detect` returned. `Engine.Flush(ctx)` waits until the
 observations queued before it were delivered, abandoned or dropped; call
 it before exiting, as `examples/observe` does. Do not
 call it from an observation: it would wait for that observation's own
 bound.
 
-- **Bounded.** The lane holds `core.ObservationQueue` (1024)
-  observations, at most 1 MiB of log text (since v0.16.0), and at most
+- **Bounded.** Each lane holds `core.ObservationQueue` (1024)
+  observations, and the lane of lines and results at most 1 MiB of log
+  text (since v0.16.0) and at most
   32 MiB of exchanges (`Result.Exchanges`, with `Trace`) in the results it
   holds for `Observer.OnResult`, the one being delivered included (since
   v0.18.0). Past any of these an observation is dropped and counted. A
@@ -46,9 +49,9 @@ bound.
   (`ProbeTimeout`). A delivery still running then is abandoned: it keeps
   running and counts in `AbandonedObservations` until it returns, and the
   lane goes on with a new goroutine, so later deliveries can overlap it.
-  While `MaxAbandoned` observations are abandoned, no new goroutine starts:
-  the waiting observations and the new ones are dropped and counted until
-  one returns.
+  While `MaxAbandoned` deliveries of a lane are abandoned, it starts no new
+  goroutine: its waiting observations and the new ones are dropped and
+  counted until one returns. The other lane's count is its own.
 - **Failures are counted.** A delivery that panics is recovered, one that
   calls `runtime.Goexit` ends only the lane's goroutine; both count in
   `FailedObservations`, and the lane goes on. Values of the application
@@ -57,6 +60,30 @@ bound.
 - **Dropped, not waited for.** A fact dropped counts in `DroppedFacts`, a
   log line or an `OnResult` call in `DroppedObservations`. Nothing is
   refused for an observation, and no observation uses the probes' budget.
+
+### Security-event capacity
+
+The facts are the security-relevant observations of a scan (OBS-R03 of
+otfabric/engineering): what it was allowed to send, what a decision
+refused, and what it sent.
+
+- **Admission.** No log line and no `OnResult` call takes room or budget of
+  the facts' lane. Within it, the facts that decide nothing
+  (`ProbeWithdrawn`, and `ProbeSkipped` for any reason but
+  `SkipIntrusiveness`) are admitted while more than a quarter of the lane
+  (256 of 1024) is free. The other facts, the audit trail, may fill it.
+- **Saturation.** Only an `OnProbe` that does not keep up loses a fact of
+  the audit trail. The loss counts in `DroppedSecurityFacts`, which moves
+  for nothing else, and in `DroppedFacts`, the total. A flood of facts
+  holds at most 1024 of them and `MaxAbandoned` goroutines, and no probe
+  waits.
+- **Delivery.** In order, one at a time; a `Logger` or an `OnResult` that
+  blocks delays none.
+- **Shutdown.** An engine has none; `Engine.Flush(ctx)` waits for both
+  lanes, the facts first, until `ctx` ends.
+
+A trail that must not lose a probe belongs in `Observer.OnStart`, which the
+probe waits for.
 
 ## Logger
 
@@ -140,18 +167,20 @@ waits for no observation (since v0.15.0). A call still running then is
 abandoned: `Scan` and `Detect` return, the probe's result wraps
 `core.ErrAbandoned` and the context's error unless it was already settled,
 and nothing the call returns later is reported. The call keeps running;
-the engine counts it until it returns, in one of two categories, each
-bounded by `MaxAbandoned` (default 64): probes and decisions, and
-observations. `Engine.Stats()` reports:
+the engine counts it until it returns, in one of three categories, each
+bounded by `MaxAbandoned` (default 64): probes and decisions, `OnProbe`
+facts (since v0.19.0), and the other observations. `Engine.Stats()` reports:
 
 | Field | Meaning |
 |---|---|
 | `Abandoned` | calls the engine stopped waiting for that have not returned, both categories; also the calls of a `Dialer` connection's method that a built-in fingerprinter's session makes when the probe's context ends (`Options.AfterFunc`, v0.14.0), while they run |
 | `AbandonedObservations` | the part of `Abandoned` that only observes: deliveries of `OnProbe`, `Observer.OnResult` and the `Logger` that outlasted their bound (v0.14.0) |
+| `AbandonedFacts` | the part of `AbandonedObservations` that are deliveries of `OnProbe` (v0.19.0) |
 | `AbandonedTotal`, `AbandonedObservationsTotal` | every call that ever counted in `Abandoned` and `AbandonedObservations`, the session hook's included; they only grow, so a call abandoned and returned between two polls is still seen (v0.17.0) |
 | `RefusedAtCapacity` | probes refused because the probes and decisions of `Abandoned` reached `EngineConfig.MaxAbandoned` (default 64): such a probe calls no hook and its result is a `*core.RefusedError` with `By` `"capacity"`. Observations never refuse a probe |
-| `DroppedFacts` | `ProbeFact`s not given to `OnProbe`: the lane was full, or the observations' budget |
-| `DroppedObservations` | log lines and `Observer.OnResult` calls dropped for the same reasons, or past the lane's bound of log text (v0.16.0) or of exchanges (v0.18.0) (v0.15.0) |
+| `DroppedFacts` | `ProbeFact`s not given to `OnProbe`: their lane was full, or their budget |
+| `DroppedSecurityFacts` | the part of `DroppedFacts` that belongs to the audit trail ([Security-event capacity](#security-event-capacity)) (v0.19.0) |
+| `DroppedObservations` | log lines and `Observer.OnResult` calls dropped because their lane or budget was full, or past the lane's bound of log text (v0.16.0) or of exchanges (v0.18.0) (v0.15.0) |
 | `RecoveredPanics` | methods of a probe's error that panicked while a scan inspected them; each is also given to `Logger.Errorf` with its stack, on the lane |
 | `ExitedErrorMethods` | methods of a probe's error that called `runtime.Goexit` while a scan inspected them (v0.13.0); the probe's result is kept |
 | `FailedObservations` | deliveries of `OnProbe`, `Observer.OnResult` or the `Logger` that panicked or called `runtime.Goexit` (v0.14.0; `OnProbe` since v0.15.0); the probe's result is kept |
@@ -170,7 +199,7 @@ allowed to send, what it refused and why.
 | `ProbeSkipped` | a fingerprinter of the target's network the scan does not run | `Skip`: `SkipNotSelected` (Protocols, Exclude), `SkipIntrusiveness`, `SkipNotLikely`, `SkipEarlyStop`, `SkipPortRefused`, `SkipCancelled` | nothing was asked or sent |
 | `ProbeRefused` | a decision refused the probe (`Authorize`, or `Detect` above `MaxIntrusiveness`) | `Err`: the `*core.RefusedError` | nothing was sent |
 | `ProbeStarted` | the gate let the probe through and it is handed to the fingerprinter | — | that anything was sent |
-| `ProbeFinished` | the engine settled the result; queued after `Observer.OnResult` | `Err` (the result's error), `Matched`, `Confidence`, `Duration`, `Counts` | that the device received or acted on anything |
+| `ProbeFinished` | the engine settled the result; before or after `Observer.OnResult` | `Err` (the result's error), `Matched`, `Confidence`, `Duration`, `Counts` | that the device received or acted on anything |
 | `ProbeWithdrawn` | after `ProbeFinished` in a parallel scan, when an early stop cancelled the probe: its result is not in the `Report` | — | — |
 
 A probe's facts are `ProbeSkipped`, or `ProbeRefused`, or `ProbeStarted`
@@ -195,7 +224,7 @@ probe through); `ProbeWithdrawn` may follow.
   `TraceLimit` (exchanges left out of a full trace). A response that is not
   the protocol is the result itself (no match, `InvalidResponseError`). A
   fingerprinter of your own notes anomalies with `Options.Note`.
-- **Delivery.** On the observation lane, in order, one at a time; no probe
+- **Delivery.** On the lane of facts, in order, one at a time; no probe
   waits for it (since v0.15.0; before, each probe waited for its facts up
   to one per-operation timeout). Facts may arrive after `Scan` returned;
   `Engine.Flush` waits for them.
