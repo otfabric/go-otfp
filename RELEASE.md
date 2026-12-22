@@ -3,6 +3,21 @@
 > **Stability:** `v0.x` is pre-1.0. Public APIs may change between minor
 > tags; pin versions and read these notes before upgrading.
 
+## v0.19.1
+
+**Date:** 2026-12-22
+**Previous release:** v0.19.0
+
+`otprobe` is built on go-otfp v0.19.0 (was v0.18.0). The library is unchanged.
+
+The otprobe binaries attached to the v0.19.0 release were built on go-otfp v0.18.0; those of v0.19.1 are built on v0.19.0.
+
+### Changed
+
+- `otprobe`: requires go-otfp v0.19.0. The refusals and other probe facts of a scan no longer wait behind its log lines.
+
+---
+
 ## v0.19.0
 
 **Date:** 2026-12-22
