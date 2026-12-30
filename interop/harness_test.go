@@ -122,9 +122,9 @@ var adapters = []adapter{
 	},
 	{
 		name: "s7-snap7", proto: core.ProtocolS7, port: 102,
-		image:     env("OTFP_S7_IMAGE", "ghcr.io/otfabric/snap7-interop-native@sha256:6b97b3233346323508c5c3caf7be3a151fa75ac017592d14919b7112efa46b88"),
+		image:     env("OTFP_S7_IMAGE", "ghcr.io/otfabric/s7comm-interop-native@sha256:6d991a5d72c42a5b69d4b432e0b44e3b9637094c41b4b4ad610afaf4bcc08e3d"),
 		env:       map[string]string{"SNAP_INTEROP_FIXTURE": "/fixtures/basic-db.compiled.json", "SNAP_INTEROP_LISTEN_ADDRESS": "0.0.0.0", "SNAP_INTEROP_PORT": "102", "SNAP_INTEROP_STATE_PATH": "/tmp/state.json"},
-		mountRepo: "snap7-interop/fixtures/compiled", mountAt: "/fixtures",
+		mountRepo: "s7comm-interop/fixtures/compiled", mountAt: "/fixtures",
 	},
 	{
 		name: "opcua-open62541", proto: core.ProtocolOPCUA, port: 4840,

@@ -61,7 +61,7 @@ The suite covers 18 reference servers and setups:
 | Modbus | pymodbus | modbus-interop v0.3.3 |
 | DNP3 | opendnp3 | dnp3-interop v0.11.2 |
 | IEC 104 | lib60870 | iec104-interop v0.5.0 |
-| S7comm | Snap7 | snap7-interop v0.4.2 |
+| S7comm | Snap7 | s7comm-interop v0.10.0 |
 | OPC UA | open62541 | opcua-interop v0.19.0 |
 | EtherNet/IP | OpENer | ethernetip-interop v0.6.1 |
 | BACnet/IP | bacnet-stack | bacnet-interop v0.11.3 |
