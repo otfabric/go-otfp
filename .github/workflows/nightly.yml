@@ -89,7 +89,7 @@ jobs:
           go-version-file: go.mod
       - name: Check out the fixture repositories beside go-otfp
         run: |
-          for r in snap7-interop opcua-interop ieee20305-interop; do
+          for r in s7comm-interop opcua-interop ieee20305-interop; do
             git clone -q --depth 1 "https://github.com/otfabric/$r.git" "../$r"
           done
       - name: Load the CAN modules (CANopen gateway test on vcan)
